@@ -231,6 +231,9 @@ fn logFn(
     comptime format: []const u8,
     args: anytype,
 ) void {
-    if (@backingInt(level) > @backingInt(runtime_log_level)) return;
+    // The blank/wake commands are always logged: twice per blank, and the only
+    // trace of whether levee tried to turn the outputs back on.
+    const lifecycle = scope == .command and level == .info;
+    if (!lifecycle and @backingInt(level) > @backingInt(runtime_log_level)) return;
     log.defaultLog(level, scope, format, args);
 }

@@ -200,7 +200,9 @@ fn i420ToRgba(planes: [3][*c]const u8, strides: [3]usize, dst: DecodedImage, m: 
         var col: usize = 0;
         while (col + lanes <= dst.width) : (col += lanes) {
             const rgba = m.toRgba(y_row[col..][0..lanes].*, u_row[col / 2 ..][0 .. lanes / 2].*, v_row[col / 2 ..][0 .. lanes / 2].*);
-            out[col * 4 ..][0 .. lanes * 4].* = @bitCast(rgba);
+            // Not @bitCast: Zig 0.17 lowers an array-to-array bit cast to a
+            // per-bit loop (15x slower, 42 ms per 4K frame).
+            @memcpy(out[col * 4 ..][0 .. lanes * 4], mem.asBytes(&rgba));
         }
         if (col == dst.width) continue;
 
@@ -211,8 +213,8 @@ fn i420ToRgba(planes: [3][*c]const u8, strides: [3]usize, dst: DecodedImage, m: 
         @memcpy(y[0..n], y_row[col..][0..n]);
         @memcpy(u[0 .. (n + 1) / 2], u_row[col / 2 ..][0 .. (n + 1) / 2]);
         @memcpy(v[0 .. (n + 1) / 2], v_row[col / 2 ..][0 .. (n + 1) / 2]);
-        const rgba: [lanes * 4]u8 = @bitCast(m.toRgba(y, u, v));
-        @memcpy(out[col * 4 ..], rgba[0 .. n * 4]);
+        const rgba = m.toRgba(y, u, v);
+        @memcpy(out[col * 4 ..], mem.asBytes(&rgba)[0 .. n * 4]);
     }
 }
 

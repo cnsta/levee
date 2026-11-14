@@ -39,7 +39,9 @@ pub fn run(gpa: mem.Allocator, argv: []const []const u8) void {
 
     var status: c_int = undefined;
     _ = system.waitpid(@intCast(rc), &status, 0);
-    log.info("ran {s}", .{argv[0]});
+    // Always in the journal (see main.zig logFn): tells a wake that never ran
+    // from one the compositor or monitor ignored.
+    log.info("ran {s} {s}", .{ argv[0], if (argv.len > 1) argv[1] else "" });
 }
 
 const Prepared = struct {
@@ -47,6 +49,7 @@ const Prepared = struct {
     candidates: []const [*:0]const u8,
 };
 
+/// Everything allocated before the fork.
 fn prepare(a: mem.Allocator, argv: []const []const u8) !Prepared {
     const c_argv = try a.allocSentinel(?[*:0]const u8, argv.len, null);
     for (argv, c_argv) |arg, *c| c.* = (try a.dupeSentinel(u8, arg, 0)).ptr;
@@ -64,7 +67,7 @@ fn prepare(a: mem.Allocator, argv: []const []const u8) !Prepared {
     return .{ .argv = c_argv.ptr, .candidates = candidates.items };
 }
 
-/// a command-line flag's value: split on whitespace, no quoting or globbing,
+/// A command-line flag's value: split on whitespace, no quoting or globbing,
 /// so `wlopm --off *` passes a literal `*`.
 pub fn split(a: mem.Allocator, raw: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
