@@ -9,15 +9,16 @@ pub const max_len = 1024;
 buf: [max_len]u8 align(heap.page_size_max) = @splat(0),
 len: usize = 0,
 
-pub fn init() Secret {
-    var secret: Secret = .{};
-    secret.protect();
-    return secret;
-}
-
 pub fn protect(secret: *Secret) void {
     lockAgainstSwap(&secret.buf);
     excludeFromCoreDumpsBestEffort(&secret.buf);
+    disableDumpingBestEffort();
+}
+
+fn disableDumpingBestEffort() void {
+    _ = posix.prctl(.SET_DUMPABLE, .{0}) catch |err| {
+        std.log.warn("prctl(PR_SET_DUMPABLE, 0) failed: {s}", .{@errorName(err)});
+    };
 }
 
 fn lockAgainstSwap(buf: []align(heap.page_size_max) const u8) void {
@@ -99,8 +100,9 @@ test "backspace removes whole characters" {
     try std.testing.expect(secret.isEmpty());
 }
 
-test "init() still behaves like a normal Secret for append/clear" {
-    var secret: Secret = .init();
+test "a protected Secret still behaves normally for append/clear" {
+    var secret: Secret = .{};
+    secret.protect();
 
     secret.append("hunter2");
     try std.testing.expectEqualStrings("hunter2", secret.slice());
