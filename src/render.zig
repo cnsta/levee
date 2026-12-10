@@ -11,12 +11,16 @@ pub const Canvas = struct {
     height: u31,
 
     pub fn fill(canvas: Canvas, color: Color) void {
-        @memset(canvas.pixels, @as(u32, color));
+        @memset(canvas.pixels, opaque_alpha | color);
+    }
+
+    pub fn clear(canvas: Canvas) void {
+        @memset(canvas.pixels, 0);
     }
 
     fn set(canvas: Canvas, x: i32, y: i32, color: Color) void {
         if (x < 0 or y < 0 or x >= canvas.width or y >= canvas.height) return;
-        canvas.pixels[@as(usize, @intCast(y)) * canvas.width + @as(usize, @intCast(x))] = color;
+        canvas.pixels[@as(usize, @intCast(y)) * canvas.width + @as(usize, @intCast(x))] = opaque_alpha | color;
     }
 
     pub fn fillRect(canvas: Canvas, x0: i32, y0: i32, w: i32, h: i32, color: Color) void {
@@ -100,6 +104,8 @@ pub const Canvas = struct {
     }
 };
 
+const opaque_alpha: u32 = 0xff00_0000;
+
 pub fn textWidth(text: []const u8, scale: i32) i32 {
     if (text.len == 0) return 0;
     const advance = (Font.width + 1) * scale;
@@ -143,6 +149,20 @@ test "blend at full coverage returns the foreground untouched" {
 test "blend clamps coverage outside [0, 1]" {
     try testing.expectEqual(blend(0xffffff, 0x000000, 1.0), blend(0xffffff, 0x000000, 5.0));
     try testing.expectEqual(blend(0xffffff, 0x000000, 0.0), blend(0xffffff, 0x000000, -5.0));
+}
+
+test "drawn pixels are opaque over a cleared canvas" {
+    var buf: [Font.height * Font.width]u32 = undefined;
+    const canvas: Canvas = .{ .pixels = &buf, .width = Font.width, .height = Font.height };
+    canvas.clear();
+    canvas.drawGlyph(0, 0, '*', 0x123456, 1);
+    var drawn: usize = 0;
+    for (buf) |px| {
+        if (px == 0) continue;
+        try testing.expectEqual(@as(u32, 0xff123456), px);
+        drawn += 1;
+    }
+    try testing.expect(drawn > 0);
 }
 
 test "textWidth is zero for an empty string and grows by one advance per glyph" {
