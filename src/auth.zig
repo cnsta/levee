@@ -1,5 +1,6 @@
 const std = @import("std");
 const pam = @import("pam");
+const build_options = @import("build_options");
 
 const posix = std.posix;
 const system = std.posix.system;
@@ -7,6 +8,8 @@ const system = std.posix.system;
 const log = std.log.scoped(.auth);
 
 const service = "levee";
+
+pub const test_password = "levee-test";
 
 pub const Attempt = struct {
     fd: posix.fd_t,
@@ -60,6 +63,12 @@ pub fn finish(attempt: Attempt) bool {
 var current_password: ?[]const u8 = null;
 
 fn child(username: []const u8, password: []const u8, write_fd: posix.fd_t) noreturn {
+    if (build_options.test_auth) {
+        const ok = std.mem.eql(u8, password, test_password);
+        report(write_fd, ok);
+        std.process.exit(if (ok) 0 else 1);
+    }
+
     current_password = password;
 
     var user_buf: [256:0]u8 = undefined;
