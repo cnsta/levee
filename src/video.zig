@@ -16,7 +16,6 @@ bytes: []const u8,
 owns_bytes: bool,
 track: mp4.Track,
 codec: c.vpx_codec_ctx_t,
-frame: DecodedImage,
 decoded: ?usize = null,
 
 pub fn create(gpa: mem.Allocator, bytes: []const u8, owns_bytes: bool) !*Video {
@@ -24,10 +23,6 @@ pub fn create(gpa: mem.Allocator, bytes: []const u8, owns_bytes: bool) !*Video {
 
     var track = try mp4.parse(gpa, bytes);
     errdefer track.deinit(gpa);
-
-    const pixels = try gpa.alloc(u8, @as(usize, track.width) * track.height * 4);
-    errdefer gpa.free(pixels);
-    @memset(pixels, 0);
 
     const video = try gpa.create(Video);
     errdefer gpa.destroy(video);
@@ -37,7 +32,6 @@ pub fn create(gpa: mem.Allocator, bytes: []const u8, owns_bytes: bool) !*Video {
         .owns_bytes = owns_bytes,
         .track = track,
         .codec = undefined,
-        .frame = .{ .width = track.width, .height = track.height, .pixels = pixels, .@"opaque" = true },
     };
 
     const cfg: c.vpx_codec_dec_cfg_t = .{ .threads = 1, .w = 0, .h = 0 };
@@ -49,19 +43,23 @@ pub fn create(gpa: mem.Allocator, bytes: []const u8, owns_bytes: bool) !*Video {
         log.err("failed to initialize the {s} decoder", .{@tagName(track.codec)});
         return error.DecoderInit;
     }
-    errdefer _ = c.vpx_codec_destroy(&video.codec);
-
-    try video.decode(0);
     return video;
 }
 
 pub fn destroy(video: *Video) void {
     const gpa = video.gpa;
     _ = c.vpx_codec_destroy(&video.codec);
-    gpa.free(video.frame.pixels);
     video.track.deinit(gpa);
     if (video.owns_bytes) gpa.free(video.bytes);
     gpa.destroy(video);
+}
+
+pub fn width(video: *const Video) u32 {
+    return video.track.width;
+}
+
+pub fn height(video: *const Video) u32 {
+    return video.track.height;
 }
 
 pub fn frameCount(video: *const Video) usize {
@@ -72,16 +70,16 @@ pub fn delayMs(video: *const Video, index: usize) u32 {
     return video.track.samples[index].delay_ms;
 }
 
-pub fn decode(video: *Video, index: usize) !void {
+pub fn decode(video: *Video, index: usize, dst: DecodedImage) !void {
     var next: usize = if (video.decoded) |d| d + 1 else 0;
     if (index < next) next = 0;
     while (next <= index) : (next += 1) {
-        try video.feed(next, next == index);
+        try video.feed(next, if (next == index) dst else null);
         video.decoded = next;
     }
 }
 
-fn feed(video: *Video, index: usize, convert: bool) !void {
+fn feed(video: *Video, index: usize, convert: ?DecodedImage) !void {
     const data = video.track.sampleBytes(video.bytes, index);
     if (c.vpx_codec_decode(&video.codec, data.ptr, @intCast(data.len), null, 0) != c.VPX_CODEC_OK) {
         log.err("failed to decode frame {d}: {s}", .{ index, mem.sliceTo(c.vpx_codec_error(&video.codec), 0) });
@@ -92,19 +90,17 @@ fn feed(video: *Video, index: usize, convert: bool) !void {
     var shown: ?*c.vpx_image_t = null;
     while (c.vpx_codec_get_frame(&video.codec, &iter)) |img| shown = img;
     const img = shown orelse return;
-    if (!convert) return;
+    const dst = convert orelse return;
 
     if (img.fmt != c.VPX_IMG_FMT_I420 or img.bit_depth != 8) return error.UnsupportedPixelFormat;
-    if (img.d_w != video.frame.width or img.d_h != video.frame.height) {
-        const pixels = try video.gpa.realloc(video.frame.pixels, @as(usize, img.d_w) * img.d_h * 4);
-        video.frame = .{ .width = img.d_w, .height = img.d_h, .pixels = pixels, .@"opaque" = true };
-    }
+    // The frames live in fixed-size wl_shm slots sized from the track header.
+    if (img.d_w != dst.width or img.d_h != dst.height) return error.FrameSizeChanged;
 
     const matrix = Matrix.pick(img.cs, img.range, img.d_h);
-    i420ToRgba(
+    i420ToXrgb(
         .{ img.planes[0], img.planes[1], img.planes[2] },
         .{ @intCast(img.stride[0]), @intCast(img.stride[1]), @intCast(img.stride[2]) },
-        video.frame,
+        dst,
         matrix,
     );
 }
@@ -141,17 +137,17 @@ pub const Matrix = struct {
         };
     }
 
-    pub fn pick(cs: c.vpx_color_space_t, range: c.vpx_color_range_t, height: u32) Matrix {
+    pub fn pick(cs: c.vpx_color_space_t, range: c.vpx_color_range_t, frame_height: u32) Matrix {
         const full = range == c.VPX_CR_FULL_RANGE;
         return switch (cs) {
             c.VPX_CS_BT_601, c.VPX_CS_SMPTE_170 => init(0.299, 0.114, full),
             c.VPX_CS_BT_709 => init(0.2126, 0.0722, full),
             c.VPX_CS_BT_2020 => init(0.2627, 0.0593, full),
-            else => if (height >= 720) init(0.2126, 0.0722, full) else init(0.299, 0.114, full),
+            else => if (frame_height >= 720) init(0.2126, 0.0722, full) else init(0.299, 0.114, full),
         };
     }
 
-    fn toRgba(m: Matrix, y: [lanes]u8, u: [lanes / 2]u8, v: [lanes / 2]u8) [lanes]u32 {
+    fn toXrgb(m: Matrix, y: [lanes]u8, u: [lanes / 2]u8, v: [lanes / 2]u8) [lanes]u32 {
         const widen = comptime blk: {
             var mask: [lanes]i32 = undefined;
             for (&mask, 0..) |*e, i| e.* = @intCast(i / 2);
@@ -171,12 +167,12 @@ pub const Matrix = struct {
         const g = clamp8(yy +| splat(m.gu) * uu +| splat(m.gv) * vv);
         const b = clamp8(yy +| splat(m.bu) * uu);
         const U = @Vector(lanes, u32);
-        return r | (g << @splat(8)) | (b << @splat(16)) | @as(U, @splat(0xff00_0000));
+        return b | (g << @splat(8)) | (r << @splat(16)) | @as(U, @splat(0xff00_0000));
     }
 
     pub fn toRgb(m: Matrix, y: u8, u: u8, v: u8) [3]u8 {
-        const word = m.toRgba(@splat(y), @splat(u), @splat(v))[0];
-        return .{ @truncate(word), @truncate(word >> 8), @truncate(word >> 16) };
+        const word = m.toXrgb(@splat(y), @splat(u), @splat(v))[0];
+        return .{ @truncate(word >> 16), @truncate(word >> 8), @truncate(word) };
     }
 
     fn splat(x: i16) V {
@@ -190,19 +186,19 @@ pub const Matrix = struct {
 
 const lanes = 16;
 
-fn i420ToRgba(planes: [3][*c]const u8, strides: [3]usize, dst: DecodedImage, m: Matrix) void {
+fn i420ToXrgb(planes: [3][*c]const u8, strides: [3]usize, dst: DecodedImage, m: Matrix) void {
     for (0..dst.height) |row| {
         const y_row = planes[0] + row * strides[0];
         const u_row = planes[1] + (row / 2) * strides[1];
         const v_row = planes[2] + (row / 2) * strides[2];
-        const out = dst.pixels[row * dst.width * 4 ..][0 .. dst.width * 4];
+        const out = dst.pixels[row * dst.width ..][0..dst.width];
 
         var col: usize = 0;
         while (col + lanes <= dst.width) : (col += lanes) {
-            const rgba = m.toRgba(y_row[col..][0..lanes].*, u_row[col / 2 ..][0 .. lanes / 2].*, v_row[col / 2 ..][0 .. lanes / 2].*);
-            // Not @bitCast: Zig 0.17 lowers an array-to-array bit cast to a
+            const xrgb = m.toXrgb(y_row[col..][0..lanes].*, u_row[col / 2 ..][0 .. lanes / 2].*, v_row[col / 2 ..][0 .. lanes / 2].*);
+            // Never an array-to-array @bitCast here: Zig 0.17 lowers it to a
             // per-bit loop (15x slower, 42 ms per 4K frame).
-            @memcpy(out[col * 4 ..][0 .. lanes * 4], mem.asBytes(&rgba));
+            @memcpy(out[col..][0..lanes], &xrgb);
         }
         if (col == dst.width) continue;
 
@@ -213,8 +209,8 @@ fn i420ToRgba(planes: [3][*c]const u8, strides: [3]usize, dst: DecodedImage, m: 
         @memcpy(y[0..n], y_row[col..][0..n]);
         @memcpy(u[0 .. (n + 1) / 2], u_row[col / 2 ..][0 .. (n + 1) / 2]);
         @memcpy(v[0 .. (n + 1) / 2], v_row[col / 2 ..][0 .. (n + 1) / 2]);
-        const rgba = m.toRgba(y, u, v);
-        @memcpy(out[col * 4 ..], mem.asBytes(&rgba)[0 .. n * 4]);
+        const xrgb = m.toXrgb(y, u, v);
+        @memcpy(out[col..], xrgb[0..n]);
     }
 }
 
@@ -226,19 +222,24 @@ test "decodes the test clip: real pixels, frames change, loops back to 0" {
     const video = try create(testing.allocator, sample_video, false);
     defer video.destroy();
 
-    try testing.expectEqual(@as(u32, 64), video.frame.width);
-    try testing.expectEqual(@as(u32, 36), video.frame.height);
+    try testing.expectEqual(@as(u32, 64), video.width());
+    try testing.expectEqual(@as(u32, 36), video.height());
 
-    const first = try testing.allocator.dupe(u8, video.frame.pixels);
-    defer testing.allocator.free(first);
-    try testing.expect(mem.indexOfNone(u8, first, &.{ 0, 255 }) != null);
+    var first: [64 * 36]u32 = undefined;
+    var later: [64 * 36]u32 = undefined;
+    try video.decode(0, .{ .width = 64, .height = 36, .pixels = &first });
+    for (first) |px| try testing.expectEqual(@as(u32, 0xff), px >> 24);
+    try testing.expect(mem.indexOfNone(u32, &first, &.{ 0xff000000, 0xffffffff }) != null);
 
-    try video.decode(1);
-    try video.decode(2);
-    try testing.expect(!mem.eql(u8, first, video.frame.pixels));
+    try video.decode(1, .{ .width = 64, .height = 36, .pixels = &later });
+    try video.decode(2, .{ .width = 64, .height = 36, .pixels = &later });
+    try testing.expect(!mem.eql(u32, &first, &later));
 
-    try video.decode(0);
-    try testing.expectEqualSlices(u8, first, video.frame.pixels);
+    try video.decode(0, .{ .width = 64, .height = 36, .pixels = &later });
+    try testing.expectEqualSlices(u32, &first, &later);
+
+    var wrong: [4]u32 = undefined;
+    try testing.expectError(error.FrameSizeChanged, video.decode(1, .{ .width = 2, .height = 2, .pixels = &wrong }));
 }
 
 test "create rejects garbage without leaking" {
@@ -265,7 +266,7 @@ test "Matrix: BT.709 limited-range pure red round-trips" {
     try testing.expect(rgb[2] <= 2);
 }
 
-test "i420ToRgba: an odd-width tail converts like the vector body" {
+test "i420ToXrgb: an odd-width tail converts like the vector body" {
     const w = lanes + 3;
     var y: [w * 2]u8 = undefined;
     for (&y, 0..) |*e, i| e.* = @intCast(16 + i * 7 % 220);
@@ -275,12 +276,13 @@ test "i420ToRgba: an odd-width tail converts like the vector body" {
         a.* = @intCast(40 + i * 13);
         b.* = @intCast(200 - i * 11);
     }
-    var pixels: [w * 2 * 4]u8 = undefined;
+    var pixels: [w * 2]u32 = undefined;
     const m = Matrix.init(0.2126, 0.0722, false);
-    i420ToRgba(.{ &y, &u, &v }, .{ w, 0, 0 }, .{ .width = w, .height = 2, .pixels = &pixels }, m);
+    i420ToXrgb(.{ &y, &u, &v }, .{ w, 0, 0 }, .{ .width = w, .height = 2, .pixels = &pixels }, m);
 
     for (0..2) |row| for (0..w) |col| {
         const rgb = m.toRgb(y[row * w + col], u[col / 2], v[col / 2]);
-        try testing.expectEqualSlices(u8, &.{ rgb[0], rgb[1], rgb[2], 255 }, pixels[(row * w + col) * 4 ..][0..4]);
+        const want = 0xff00_0000 | @as(u32, rgb[0]) << 16 | @as(u32, rgb[1]) << 8 | rgb[2];
+        try testing.expectEqual(want, pixels[row * w + col]);
     };
 }
