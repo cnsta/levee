@@ -1,6 +1,6 @@
 .{
     .name = .levee,
-    .version = "0.1.8",
+    .version = "0.1.9",
     .fingerprint = 0xe33674b71e7e219f,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{

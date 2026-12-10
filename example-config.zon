@@ -39,6 +39,14 @@
         .on_black = .{ "wlopm", "--off", "*" },
         .on_wake = .{ "wlopm", "--on", "*" },
     },
+    // A clock above the password: two lines in strftime format (`man
+    // strftime`), in your time zone; "" hides a line. With %S or %T it
+    // updates every second, else every minute.
+    .clock = .{
+        .time = "%H:%M",
+        .date = "%A %d %B",
+        .color = 0x93a1a1,
+    },
     // Ignore Enter with nothing typed.
     .ignore_empty_password = false,
 }
