@@ -4,6 +4,7 @@ const math = std.math;
 
 const zigimg = @import("zigimg");
 const gfx = @import("render.zig");
+const shm = @import("shm.zig");
 const Video = @import("video.zig");
 const mp4 = @import("video/mp4.zig");
 
@@ -14,18 +15,15 @@ pub const Mode = enum { fill, fit, stretch, center, tile };
 pub const DecodedImage = struct {
     width: u32,
     height: u32,
-    pixels: []u8,
+    pixels: []u32,
     @"opaque": bool = false,
-
-    pub fn deinit(image: *DecodedImage, gpa: mem.Allocator) void {
-        gpa.free(image.pixels);
-        image.* = undefined;
-    }
 };
 
 pub const Background = struct {
     source: Source,
     loop_count: i32,
+    mapping: shm.Mapping,
+    slots: []DecodedImage,
 
     pub const Source = union(enum) {
         frames: Frames,
@@ -33,25 +31,22 @@ pub const Background = struct {
     };
 
     pub const Frames = struct {
-        images: []DecodedImage,
         delays_ms: []u32,
     };
 
     pub fn deinit(bg: *Background, gpa: mem.Allocator) void {
         switch (bg.source) {
-            .frames => |f| {
-                for (f.images) |*image| image.deinit(gpa);
-                gpa.free(f.images);
-                gpa.free(f.delays_ms);
-            },
+            .frames => |f| gpa.free(f.delays_ms),
             .video => |v| v.destroy(),
         }
+        gpa.free(bg.slots);
+        bg.mapping.deinit();
         bg.* = undefined;
     }
 
     pub fn frameCount(bg: Background) usize {
         return switch (bg.source) {
-            .frames => |f| f.images.len,
+            .frames => |f| f.delays_ms.len,
             .video => |v| v.frameCount(),
         };
     }
@@ -67,20 +62,16 @@ pub const Background = struct {
         return bg.frameCount() > 1;
     }
 
-    pub fn current(bg: Background, index: usize) DecodedImage {
-        return switch (bg.source) {
-            .frames => |f| f.images[index],
-            .video => |v| v.frame,
-        };
+    pub fn slotOffset(bg: Background, slot: usize) usize {
+        return @intFromPtr(bg.slots[slot].pixels.ptr) - @intFromPtr(bg.mapping.bytes.ptr);
     }
 
-    pub fn show(bg: Background, index: usize) !void {
-        switch (bg.source) {
-            .frames => {},
-            .video => |v| try v.decode(index),
-        }
+    pub fn decodeInto(bg: Background, index: usize, slot: usize) !void {
+        try bg.source.video.decode(index, bg.slots[slot]);
     }
 };
+
+pub const video_slots = 3;
 
 pub const max_decoded_bytes: usize = 256 * 1024 * 1024;
 
@@ -135,9 +126,30 @@ pub const max_file_bytes: usize = 512 * 1024 * 1024;
 pub fn load(gpa: mem.Allocator, io: std.Io, path: []const u8) !Background {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes));
     // the video owns the bytes (it decodes samples from them on demand).
-    if (mp4.sniff(bytes)) return .{ .source = .{ .video = try Video.create(gpa, bytes, true) }, .loop_count = -1 };
+    if (mp4.sniff(bytes)) return loadVideo(gpa, bytes);
     defer gpa.free(bytes);
     return loadImage(gpa, bytes);
+}
+
+fn loadVideo(gpa: mem.Allocator, bytes: []const u8) !Background {
+    const video = try Video.create(gpa, bytes, true);
+    errdefer video.destroy();
+
+    const frame_words = @as(usize, video.width()) * video.height();
+    var mapping = try shm.Mapping.create("levee-video", frame_words * 4 * video_slots);
+    errdefer mapping.deinit();
+
+    const slots = try gpa.alloc(DecodedImage, video_slots);
+    errdefer gpa.free(slots);
+    for (slots, 0..) |*slot, i| slot.* = .{
+        .width = video.width(),
+        .height = video.height(),
+        .pixels = mapping.words()[i * frame_words ..][0..frame_words],
+        .@"opaque" = true,
+    };
+    try video.decode(0, slots[0]);
+
+    return .{ .source = .{ .video = video }, .loop_count = -1, .mapping = mapping, .slots = slots };
 }
 
 fn loadImage(gpa: mem.Allocator, bytes: []const u8) !Background {
@@ -156,8 +168,8 @@ fn fromImage(gpa: mem.Allocator, image: zigimg.Image) !Background {
     const h: u32 = @intCast(image.height);
 
     var count: usize = if (image.isAnimation()) image.animation.frames.items.len else 1;
-    const frame_bytes = @as(usize, w) * @as(usize, h) * 4;
-    if (count > 1 and count *| frame_bytes > max_decoded_bytes) {
+    const frame_words = @as(usize, w) * @as(usize, h);
+    if (count > 1 and count *| frame_words *| 4 > max_decoded_bytes) {
         log.warn(
             "animation has {d} frames of {d}x{d}, over the {d} MiB decode budget; showing only the first frame",
             .{ count, w, h, max_decoded_bytes / (1024 * 1024) },
@@ -165,50 +177,44 @@ fn fromImage(gpa: mem.Allocator, image: zigimg.Image) !Background {
         count = 1;
     }
 
-    const frames = try gpa.alloc(DecodedImage, count);
-    var made: usize = 0;
-    errdefer {
-        for (frames[0..made]) |*frame| frame.deinit(gpa);
-        gpa.free(frames);
-    }
+    var mapping = try shm.Mapping.create("levee-image", count * frame_words * 4);
+    errdefer mapping.deinit();
+    const slots = try gpa.alloc(DecodedImage, count);
+    errdefer gpa.free(slots);
     const delays = try gpa.alloc(u32, count);
     errdefer gpa.free(delays);
 
-    if (image.isAnimation()) {
-        for (image.animation.frames.items[0..count], 0..) |frame, i| {
-            frames[i] = try normalize(gpa, w, h, &frame.pixels);
-            made += 1;
+    for (slots, 0..) |*slot, i| {
+        const pixels = mapping.words()[i * frame_words ..][0..frame_words];
+        if (image.isAnimation()) {
+            const frame = image.animation.frames.items[i];
+            slot.* = try normalize(w, h, &frame.pixels, pixels);
             delays[i] = clampDelay(frame.duration);
+        } else {
+            slot.* = try normalize(w, h, &image.pixels, pixels);
+            delays[i] = fallback_delay_ms;
         }
-    } else {
-        frames[0] = try normalize(gpa, w, h, &image.pixels);
-        made += 1;
-        delays[0] = fallback_delay_ms;
     }
 
     return .{
-        .source = .{ .frames = .{ .images = frames, .delays_ms = delays } },
+        .source = .{ .frames = .{ .delays_ms = delays } },
         .loop_count = image.animation.loop_count,
+        .mapping = mapping,
+        .slots = slots,
     };
 }
 
-fn normalize(gpa: mem.Allocator, w: u32, h: u32, storage: *const zigimg.color.PixelStorage) !DecodedImage {
+fn normalize(w: u32, h: u32, storage: *const zigimg.color.PixelStorage, pixels: []u32) !DecodedImage {
     const total = @as(usize, w) * @as(usize, h);
     if (storage.len() < total) return error.TruncatedFrame;
-
-    const pixels = try gpa.alloc(u8, total * 4);
-    errdefer gpa.free(pixels);
 
     var it = zigimg.color.PixelStorageIterator.init(storage);
     var i: usize = 0;
     var all_opaque = true;
     while (it.next()) |c| : (i += 1) {
         if (i == total) break;
-        pixels[i * 4 + 0] = to8(c.r);
-        pixels[i * 4 + 1] = to8(c.g);
-        pixels[i * 4 + 2] = to8(c.b);
-        pixels[i * 4 + 3] = to8(c.a);
-        all_opaque = all_opaque and pixels[i * 4 + 3] == 255;
+        pixels[i] = premultiply(to8(c.r), to8(c.g), to8(c.b), to8(c.a));
+        all_opaque = all_opaque and pixels[i] >> 24 == 255;
     }
 
     return .{ .width = w, .height = h, .pixels = pixels, .@"opaque" = all_opaque };
@@ -218,143 +224,103 @@ fn to8(v: f32) u8 {
     return @intFromFloat(math.clamp(v, 0.0, 1.0) * 255.0 + 0.5);
 }
 
-pub fn composite(canvas: gfx.Canvas, image: DecodedImage, mode: Mode, bg: gfx.Color) void {
-    if (image.width == 0 or image.height == 0) return;
-    if (canvas.width == 0 or canvas.height == 0) return;
-
-    switch (mode) {
-        .tile => compositeTile(canvas, image, bg),
-        else => compositeScaled(canvas, image, placement(mode, image.width, image.height, canvas.width, canvas.height), bg),
-    }
+pub fn premultiply(r: u8, g: u8, b: u8, a: u8) u32 {
+    const pm = struct {
+        fn f(c: u8, alpha: u8) u32 {
+            return (@as(u32, c) * alpha + 127) / 255;
+        }
+    }.f;
+    return @as(u32, a) << 24 | pm(r, a) << 16 | pm(g, a) << 8 | pm(b, a);
 }
 
-const Placement = struct {
+pub const Viewport = struct {
+    src_x: f64,
+    src_y: f64,
+    src_w: f64,
+    src_h: f64,
     dst_x: i32,
     dst_y: i32,
     dst_w: i32,
     dst_h: i32,
 };
 
-fn placement(mode: Mode, img_w: u32, img_h: u32, buf_w: u32, buf_h: u32) Placement {
-    const iw: f32 = @floatFromInt(img_w);
-    const ih: f32 = @floatFromInt(img_h);
-    const bw: f32 = @floatFromInt(buf_w);
-    const bh: f32 = @floatFromInt(buf_h);
+pub fn viewportFor(mode: Mode, img_w: u32, img_h: u32, out_w: u32, out_h: u32) Viewport {
+    const iw: f64 = @floatFromInt(img_w);
+    const ih: f64 = @floatFromInt(img_h);
+    const ow: f64 = @floatFromInt(out_w);
+    const oh: f64 = @floatFromInt(out_h);
+    const full: Viewport = .{
+        .src_x = 0,
+        .src_y = 0,
+        .src_w = iw,
+        .src_h = ih,
+        .dst_x = 0,
+        .dst_y = 0,
+        .dst_w = @intCast(out_w),
+        .dst_h = @intCast(out_h),
+    };
 
     return switch (mode) {
-        .stretch => .{
-            .dst_x = 0,
-            .dst_y = 0,
-            .dst_w = @intCast(buf_w),
-            .dst_h = @intCast(buf_h),
+        .stretch => full,
+        .fill => blk: {
+            const scale = @max(ow / iw, oh / ih);
+            const sw = @min(iw, ow / scale);
+            const sh = @min(ih, oh / scale);
+            var v = full;
+            v.src_x = (iw - sw) / 2;
+            v.src_y = (ih - sh) / 2;
+            v.src_w = sw;
+            v.src_h = sh;
+            break :blk v;
         },
-        .center => centered(img_w, img_h, buf_w, buf_h),
-        .fill => scaledCentered(iw, ih, bw, bh, @max(bw / iw, bh / ih)),
-        .fit => scaledCentered(iw, ih, bw, bh, @min(bw / iw, bh / ih)),
+        .fit => blk: {
+            const scale = @min(ow / iw, oh / ih);
+            const dw: i32 = @max(1, @as(i32, @intFromFloat(@round(iw * scale))));
+            const dh: i32 = @max(1, @as(i32, @intFromFloat(@round(ih * scale))));
+            var v = full;
+            v.dst_w = dw;
+            v.dst_h = dh;
+            v.dst_x = @divTrunc(@as(i32, @intCast(out_w)) - dw, 2);
+            v.dst_y = @divTrunc(@as(i32, @intCast(out_h)) - dh, 2);
+            break :blk v;
+        },
+        .center => blk: {
+            const x = centerAxis(img_w, out_w);
+            const y = centerAxis(img_h, out_h);
+            break :blk .{
+                .src_x = @floatFromInt(x.src),
+                .src_y = @floatFromInt(y.src),
+                .src_w = @floatFromInt(x.len),
+                .src_h = @floatFromInt(y.len),
+                .dst_x = x.dst,
+                .dst_y = y.dst,
+                .dst_w = @intCast(x.len),
+                .dst_h = @intCast(y.len),
+            };
+        },
         .tile => unreachable,
     };
 }
 
-fn centered(img_w: u32, img_h: u32, buf_w: u32, buf_h: u32) Placement {
-    const dw: i32 = @intCast(img_w);
-    const dh: i32 = @intCast(img_h);
-    return .{
-        .dst_x = @divTrunc(@as(i32, @intCast(buf_w)) - dw, 2),
-        .dst_y = @divTrunc(@as(i32, @intCast(buf_h)) - dh, 2),
-        .dst_w = dw,
-        .dst_h = dh,
-    };
+/// Native size on one axis: centered if it fits, else cropped to the middle.
+fn centerAxis(img: u32, out: u32) struct { src: u32, len: u32, dst: i32 } {
+    if (img <= out) return .{ .src = 0, .len = img, .dst = @intCast((out - img) / 2) };
+    return .{ .src = (img - out) / 2, .len = out, .dst = 0 };
 }
 
-fn scaledCentered(iw: f32, ih: f32, bw: f32, bh: f32, scale: f32) Placement {
-    const dw = iw * scale;
-    const dh = ih * scale;
-    return .{
-        .dst_x = @intFromFloat(@round((bw - dw) / 2.0)),
-        .dst_y = @intFromFloat(@round((bh - dh) / 2.0)),
-        .dst_w = @intFromFloat(@round(dw)),
-        .dst_h = @intFromFloat(@round(dh)),
-    };
-}
-
-fn compositeScaled(canvas: gfx.Canvas, image: DecodedImage, p: Placement, bg: gfx.Color) void {
-    if (p.dst_w <= 0 or p.dst_h <= 0) return;
-
-    const y0 = @max(p.dst_y, 0);
-    const y1 = @min(p.dst_y + p.dst_h, @as(i32, canvas.height));
-    const x0 = @max(p.dst_x, 0);
-    const x1 = @min(p.dst_x + p.dst_w, @as(i32, canvas.width));
-
-    const dst_w_f: f32 = @floatFromInt(p.dst_w);
-    const dst_h_f: f32 = @floatFromInt(p.dst_h);
-    const img_w_f: f32 = @floatFromInt(image.width);
-    const img_h_f: f32 = @floatFromInt(image.height);
-
-    var columns_buf: [max_columns]u32 = undefined;
-    const span: usize = @intCast(@max(x1 - x0, 0));
-    const columns: ?[]u32 = if (span <= max_columns) columns_buf[0..span] else null;
-    if (columns) |cols| for (cols, 0..) |*sx_out, i| {
-        const x: i32 = x0 + @as(i32, @intCast(i));
-        const u = (@as(f32, @floatFromInt(x - p.dst_x)) + 0.5) / dst_w_f;
-        sx_out.* = @intFromFloat(@min(u * img_w_f, img_w_f - 1.0));
-    };
-
-    var prev_sy: ?u32 = null;
-    var y = y0;
-    while (y < y1) : (y += 1) {
-        const v = (@as(f32, @floatFromInt(y - p.dst_y)) + 0.5) / dst_h_f;
-        const sy: u32 = @intFromFloat(@min(v * img_h_f, img_h_f - 1.0));
-        if (image.@"opaque") if (columns) |cols| {
-            const row = canvas.pixels[@as(usize, @intCast(y)) * canvas.width + @as(usize, @intCast(x0)) ..][0..cols.len];
-            if (prev_sy == sy) {
-                @memcpy(row, (row.ptr - canvas.width)[0..cols.len]);
-            } else {
-                const src = image.pixels[@as(usize, sy) * image.width * 4 ..];
-                for (row, cols) |*px, sx| {
-                    const s = src[@as(usize, sx) * 4 ..][0..3];
-                    px.* = (@as(u32, s[0]) << 16) | (@as(u32, s[1]) << 8) | s[2];
-                }
-            }
-            prev_sy = sy;
-            continue;
-        };
-        var x = x0;
-        while (x < x1) : (x += 1) {
-            const sx: u32 = if (columns) |cols| cols[@intCast(x - x0)] else blk: {
-                const u = (@as(f32, @floatFromInt(x - p.dst_x)) + 0.5) / dst_w_f;
-                break :blk @intFromFloat(@min(u * img_w_f, img_w_f - 1.0));
-            };
-            putPixel(canvas, x, y, image, sx, sy, bg);
+/// `.tile` (no viewporter equivalent): repeat the image over the whole
+/// canvas, pixels copied as they are (premultiplied argb8888).
+pub fn tile(canvas: gfx.Canvas, image: DecodedImage) void {
+    if (image.width == 0 or image.height == 0) return;
+    for (0..canvas.height) |y| {
+        const src = image.pixels[(y % image.height) * image.width ..][0..image.width];
+        const row = canvas.pixels[y * canvas.width ..][0..canvas.width];
+        var x: usize = 0;
+        while (x < row.len) : (x += image.width) {
+            const n = @min(image.width, row.len - x);
+            @memcpy(row[x..][0..n], src[0..n]);
         }
     }
-}
-
-const max_columns = 8192;
-
-fn compositeTile(canvas: gfx.Canvas, image: DecodedImage, bg: gfx.Color) void {
-    var y: i32 = 0;
-    while (y < canvas.height) : (y += 1) {
-        const sy: u32 = @intCast(@mod(y, @as(i32, @intCast(image.height))));
-        var x: i32 = 0;
-        while (x < canvas.width) : (x += 1) {
-            const sx: u32 = @intCast(@mod(x, @as(i32, @intCast(image.width))));
-            putPixel(canvas, x, y, image, sx, sy, bg);
-        }
-    }
-}
-
-fn putPixel(canvas: gfx.Canvas, x: i32, y: i32, image: DecodedImage, sx: u32, sy: u32, bg: gfx.Color) void {
-    const idx = (@as(usize, sy) * image.width + sx) * 4;
-    const r = image.pixels[idx + 0];
-    const g = image.pixels[idx + 1];
-    const b = image.pixels[idx + 2];
-    const a = image.pixels[idx + 3];
-    if (a == 0) return;
-
-    const fg: gfx.Color = (@as(gfx.Color, r) << 16) | (@as(gfx.Color, g) << 8) | b;
-    const px = if (a == 255) fg else gfx.blend(fg, bg, @as(f32, @floatFromInt(a)) / 255.0);
-
-    canvas.pixels[@as(usize, @intCast(y)) * canvas.width + @as(usize, @intCast(x))] = px;
 }
 
 const testing = std.testing;
@@ -365,20 +331,21 @@ test "the test GIF decodes into sane RGBA8 frames" {
 
     try testing.expect(bg.isAnimated());
     const f = bg.source.frames;
-    try testing.expectEqual(f.images.len, f.delays_ms.len);
+    try testing.expectEqual(bg.slots.len, f.delays_ms.len);
 
-    const first = f.images[0];
+    const first = bg.slots[0];
     try testing.expect(first.width > 0);
     try testing.expect(first.height > 0);
 
-    for (f.images, f.delays_ms) |frame, delay| {
+    for (bg.slots, f.delays_ms) |frame, delay| {
         try testing.expectEqual(first.width, frame.width);
         try testing.expectEqual(first.height, frame.height);
-        try testing.expectEqual(@as(usize, frame.width) * frame.height * 4, frame.pixels.len);
+        try testing.expectEqual(@as(usize, frame.width) * frame.height, frame.pixels.len);
         try testing.expect(delay >= min_delay_ms);
     }
 
-    try testing.expect(!mem.eql(u8, f.images[0].pixels, f.images[1].pixels));
+    try testing.expect(!mem.eql(u32, bg.slots[0].pixels, bg.slots[1].pixels));
+    try testing.expectEqual(bg.slotOffset(1), first.pixels.len * 4);
 }
 
 test "clampDelay treats zero and tiny GIF delays as 100ms" {
@@ -390,15 +357,18 @@ test "clampDelay treats zero and tiny GIF delays as 100ms" {
     try testing.expectEqual(@as(u32, 600), clampDelay(0.6));
 }
 
-fn testBackground(frames: []DecodedImage, delays: []u32, loop_count: i32) Background {
-    return .{ .source = .{ .frames = .{ .images = frames, .delays_ms = delays } }, .loop_count = loop_count };
+fn testBackground(delays: []u32, loop_count: i32) Background {
+    return .{
+        .source = .{ .frames = .{ .delays_ms = delays } },
+        .loop_count = loop_count,
+        .mapping = undefined,
+        .slots = &.{},
+    };
 }
 
 test "Playback: a single frame never schedules anything" {
-    var px = [_]u8{ 0, 0, 0, 255 };
-    var frames = [_]DecodedImage{testImage(&px, 1, 1)};
     var delays = [_]u32{100};
-    const bg = testBackground(&frames, &delays, -1);
+    const bg = testBackground(&delays, -1);
 
     var p = Playback.init(bg, 0);
     try testing.expectEqual(@as(?i32, null), p.timeoutMs(0));
@@ -407,10 +377,8 @@ test "Playback: a single frame never schedules anything" {
 }
 
 test "Playback: advances only once the delay has elapsed, then wraps forever" {
-    var px = [_]u8{ 0, 0, 0, 255 };
-    var frames = [_]DecodedImage{ testImage(&px, 1, 1), testImage(&px, 1, 1) };
     var delays = [_]u32{ 100, 300 };
-    const bg = testBackground(&frames, &delays, -1);
+    const bg = testBackground(&delays, -1);
 
     var p = Playback.init(bg, 1000);
     try testing.expectEqual(@as(?i32, 100), p.timeoutMs(1000));
@@ -427,10 +395,8 @@ test "Playback: advances only once the delay has elapsed, then wraps forever" {
 }
 
 test "Playback: a late wakeup shows one new frame, not the whole backlog" {
-    var px = [_]u8{ 0, 0, 0, 255 };
-    var frames = [_]DecodedImage{ testImage(&px, 1, 1), testImage(&px, 1, 1), testImage(&px, 1, 1) };
     var delays = [_]u32{ 100, 100, 100 };
-    const bg = testBackground(&frames, &delays, -1);
+    const bg = testBackground(&delays, -1);
 
     var p = Playback.init(bg, 0);
     try testing.expect(p.advance(bg, 60_000));
@@ -439,13 +405,11 @@ test "Playback: a late wakeup shows one new frame, not the whole backlog" {
 }
 
 test "Playback: a finite loop count holds the last frame" {
-    var px = [_]u8{ 0, 0, 0, 255 };
-    var frames = [_]DecodedImage{ testImage(&px, 1, 1), testImage(&px, 1, 1) };
     var delays = [_]u32{ 100, 100 };
 
     // 0 = play once.
-    var once = Playback.init(testBackground(&frames, &delays, 0), 0);
-    const bg_once = testBackground(&frames, &delays, 0);
+    var once = Playback.init(testBackground(&delays, 0), 0);
+    const bg_once = testBackground(&delays, 0);
     try testing.expect(once.advance(bg_once, 100));
     try testing.expect(!once.advance(bg_once, 200));
     try testing.expect(once.finished);
@@ -453,7 +417,7 @@ test "Playback: a finite loop count holds the last frame" {
     try testing.expectEqual(@as(?i32, null), once.timeoutMs(200));
 
     // 1 = one repeat, two plays in total.
-    const bg_twice = testBackground(&frames, &delays, 1);
+    const bg_twice = testBackground(&delays, 1);
     var twice = Playback.init(bg_twice, 0);
     try testing.expect(twice.advance(bg_twice, 100)); // -> frame 1
     try testing.expect(twice.advance(bg_twice, 200)); // wraps to frame 0
@@ -463,82 +427,48 @@ test "Playback: a finite loop count holds the last frame" {
     try testing.expect(twice.finished);
 }
 
-test "placement: stretch always maps to the full buffer regardless of image size" {
-    const p = placement(.stretch, 100, 50, 800, 600);
-    try testing.expectEqual(Placement{ .dst_x = 0, .dst_y = 0, .dst_w = 800, .dst_h = 600 }, p);
+test "viewportFor: stretch maps the whole buffer onto the whole output" {
+    const v = viewportFor(.stretch, 100, 50, 800, 600);
+    try testing.expectEqual(Viewport{ .src_x = 0, .src_y = 0, .src_w = 100, .src_h = 50, .dst_x = 0, .dst_y = 0, .dst_w = 800, .dst_h = 600 }, v);
 }
 
-test "placement: fill scales by the larger ratio and centers, cropping overflow" {
-    const p = placement(.fill, 100, 100, 800, 600);
-    try testing.expectEqual(@as(i32, 800), p.dst_w);
-    try testing.expectEqual(@as(i32, 800), p.dst_h);
-    try testing.expectEqual(@as(i32, 0), p.dst_x);
-    try testing.expectEqual(@as(i32, -100), p.dst_y);
+test "viewportFor: fill crops the overflow from the middle and covers the output" {
+    const v = viewportFor(.fill, 100, 100, 800, 600);
+    try testing.expectEqual(Viewport{ .src_x = 0, .src_y = 12.5, .src_w = 100, .src_h = 75, .dst_x = 0, .dst_y = 0, .dst_w = 800, .dst_h = 600 }, v);
 }
 
-test "placement: fit scales by the smaller ratio and centers, letterboxing" {
-    const p = placement(.fit, 100, 100, 800, 600);
-    try testing.expectEqual(@as(i32, 600), p.dst_w);
-    try testing.expectEqual(@as(i32, 600), p.dst_h);
-    try testing.expectEqual(@as(i32, 100), p.dst_x);
-    try testing.expectEqual(@as(i32, 0), p.dst_y);
+test "viewportFor: fit letterboxes the whole image" {
+    const v = viewportFor(.fit, 100, 100, 800, 600);
+    try testing.expectEqual(Viewport{ .src_x = 0, .src_y = 0, .src_w = 100, .src_h = 100, .dst_x = 100, .dst_y = 0, .dst_w = 600, .dst_h = 600 }, v);
 }
 
-test "placement: center leaves the image at native size, centered" {
-    const p = placement(.center, 100, 100, 800, 600);
-    try testing.expectEqual(@as(i32, 100), p.dst_w);
-    try testing.expectEqual(@as(i32, 100), p.dst_h);
-    try testing.expectEqual(@as(i32, 350), p.dst_x);
-    try testing.expectEqual(@as(i32, 250), p.dst_y);
+test "viewportFor: center keeps native size, cropping only what doesn't fit" {
+    const small = viewportFor(.center, 100, 100, 800, 600);
+    try testing.expectEqual(Viewport{ .src_x = 0, .src_y = 0, .src_w = 100, .src_h = 100, .dst_x = 350, .dst_y = 250, .dst_w = 100, .dst_h = 100 }, small);
+    const wide = viewportFor(.center, 1000, 100, 800, 600);
+    try testing.expectEqual(Viewport{ .src_x = 100, .src_y = 0, .src_w = 800, .src_h = 100, .dst_x = 0, .dst_y = 250, .dst_w = 800, .dst_h = 100 }, wide);
 }
 
-fn testImage(pixels: []u8, w: u32, h: u32) DecodedImage {
-    return .{ .width = w, .height = h, .pixels = pixels };
+test "viewportFor: the source rect never leaves the buffer" {
+    const sizes = [_][2]u32{ .{ 1, 1 }, .{ 3, 2 }, .{ 1920, 1080 }, .{ 7, 3000 }, .{ 3840, 2160 } };
+    for ([_]Mode{ .fill, .fit, .stretch, .center }) |mode| for (sizes) |img| for (sizes) |out| {
+        const v = viewportFor(mode, img[0], img[1], out[0], out[1]);
+        try testing.expect(v.src_x >= 0 and v.src_y >= 0 and v.src_w > 0 and v.src_h > 0);
+        try testing.expect(v.src_x + v.src_w <= @as(f64, @floatFromInt(img[0])) + 1e-9);
+        try testing.expect(v.src_y + v.src_h <= @as(f64, @floatFromInt(img[1])) + 1e-9);
+        try testing.expect(v.dst_w > 0 and v.dst_h > 0);
+    };
 }
 
-test "composite: stretch fills the entire canvas with a 1x1 opaque image's color" {
-    var buf: [4]u32 = undefined;
-    const canvas: gfx.Canvas = .{ .pixels = &buf, .width = 2, .height = 2 };
-    var px = [_]u8{ 0x11, 0x22, 0x33, 255 };
-    composite(canvas, testImage(&px, 1, 1), .stretch, 0x000000);
-    for (buf) |p| try testing.expectEqual(@as(u32, 0x112233), p);
+test "premultiply: opaque passes through, alpha scales the channels" {
+    try testing.expectEqual(@as(u32, 0xff112233), premultiply(0x11, 0x22, 0x33, 255));
+    try testing.expectEqual(@as(u32, 0x00000000), premultiply(0xff, 0xff, 0xff, 0));
+    try testing.expectEqual(@as(u32, 0x80808080), premultiply(0xff, 0xff, 0xff, 128));
 }
 
-test "composite: fully transparent pixels leave the pre-painted bg untouched" {
-    var buf = [_]u32{0xAABBCC};
-    const canvas: gfx.Canvas = .{ .pixels = &buf, .width = 1, .height = 1 };
-    var px = [_]u8{ 0xFF, 0xFF, 0xFF, 0 };
-    composite(canvas, testImage(&px, 1, 1), .stretch, 0xAABBCC);
-    try testing.expectEqual(@as(u32, 0xAABBCC), buf[0]);
-}
-
-test "composite: half-alpha pixel matches gfx.blend with coverage 0.5" {
-    var buf = [_]u32{0x000000};
-    const canvas: gfx.Canvas = .{ .pixels = &buf, .width = 1, .height = 1 };
-    var px = [_]u8{ 0xFF, 0xFF, 0xFF, 128 };
-    composite(canvas, testImage(&px, 1, 1), .stretch, 0x000000);
-    try testing.expectEqual(gfx.blend(0xFFFFFF, 0x000000, 128.0 / 255.0), buf[0]);
-}
-
-test "composite: tile repeats a 1x1 image across a larger canvas" {
-    var buf: [4]u32 = undefined;
-    const canvas: gfx.Canvas = .{ .pixels = &buf, .width = 2, .height = 2 };
-    var px = [_]u8{ 0x10, 0x20, 0x30, 255 };
-    composite(canvas, testImage(&px, 1, 1), .tile, 0x000000);
-    for (buf) |p| try testing.expectEqual(@as(u32, 0x102030), p);
-}
-
-test "composite: the opaque fast path draws exactly what the general path draws" {
-    var px: [3 * 2 * 4]u8 = undefined;
-    for (&px, 0..) |*b, i| b.* = if (i % 4 == 3) 255 else @intCast(i * 37 % 256);
-
-    for ([_]Mode{ .fill, .fit, .stretch, .center }) |mode| {
-        var slow: [7 * 5]u32 = @splat(0x010203);
-        var fast: [7 * 5]u32 = @splat(0x010203);
-        var image = testImage(&px, 3, 2);
-        composite(.{ .pixels = &slow, .width = 7, .height = 5 }, image, mode, 0x010203);
-        image.@"opaque" = true;
-        composite(.{ .pixels = &fast, .width = 7, .height = 5 }, image, mode, 0x010203);
-        try testing.expectEqualSlices(u32, &slow, &fast);
-    }
+test "tile repeats the image, clipping the last column and row" {
+    var src = [_]u32{ 1, 2, 3, 4 };
+    var buf: [5 * 3]u32 = undefined;
+    tile(.{ .pixels = &buf, .width = 5, .height = 3 }, .{ .width = 2, .height = 2, .pixels = &src });
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 1, 2, 1, 3, 4, 3, 4, 3, 1, 2, 1, 2, 1 }, &buf);
 }
