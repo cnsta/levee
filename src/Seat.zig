@@ -114,6 +114,11 @@ fn keyboardListener(_: *wl.Keyboard, event: wl.Keyboard.Event, seat: *Seat) void
         .keymap => |ev| {
             defer _ = system.close(ev.fd);
 
+            if (ev.size == 0) {
+                log.err("empty keymap", .{});
+                return;
+            }
+
             if (ev.format != .xkb_v1) {
                 log.err("unsupported keymap format {d}", .{@backingInt(ev.format)});
                 return;
