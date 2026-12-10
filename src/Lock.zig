@@ -20,12 +20,16 @@ const auth = @import("auth.zig");
 const Secret = @import("Secret.zig");
 const Output = @import("Output.zig");
 const Seat = @import("Seat.zig");
+const Font = @import("render/font.zig");
 const list = @import("util/list.zig");
 const bgimg = @import("background.zig");
+const shm_mem = @import("shm.zig");
 const Fade = @import("fade.zig").Fade;
 const command = @import("command.zig");
 const spin = @import("spinner.zig");
 const rej = @import("reject.zig");
+const clock = @import("clock.zig");
+const gfx = @import("render.zig");
 
 pub const Color = enum { init, input, input_alt, verifying, fail };
 
@@ -44,6 +48,9 @@ pub const Options = struct {
     fade_duration_s: u32,
     on_black: []const []const u8,
     on_wake: []const []const u8,
+    clock_time: []const u8,
+    clock_date: []const u8,
+    clock_color: u24,
 };
 
 gpa: mem.Allocator,
@@ -65,6 +72,9 @@ in_flight: ?auth.Attempt = null,
 io: std.Io,
 background: ?bgimg.Background = null,
 playback: bgimg.Playback = .{},
+bg_slot: usize = 0,
+bg_pool: ?*wl.ShmPool = null,
+bg_buffers: []BgBuffer = &.{},
 fade: ?Fade = null,
 blanked: bool = false,
 spinner: spin.Spinner = .{},
@@ -73,7 +83,12 @@ spinner_count: u32 = 0,
 reject: rej.Reject = .{},
 reject_buffers: [rej.frame_count]?*wl.Buffer = @splat(null),
 
-pollfds: [2]posix.pollfd,
+clock_timer: ?clock.Timer = null,
+clock_buffer: ?*wl.Buffer = null,
+clock_width: u31 = 0,
+clock_height: u31 = 0,
+
+pollfds: [3]posix.pollfd,
 
 display: *wl.Display,
 compositor: ?*wl.Compositor = null,
@@ -106,7 +121,7 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
         .gpa = gpa,
         .username = username,
         .options = options,
-        .secret = .init(),
+        .secret = .{},
         .pollfds = undefined,
         .display = wl.Display.connect(null) catch |err| {
             fatal("failed to connect to a wayland compositor: {s}", .{@errorName(err)});
@@ -118,6 +133,7 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
         .background = background_image,
     };
     defer lock.deinit();
+    lock.secret.protect();
 
     if (lock.background) |bg| lock.playback = .init(bg, lock.nowMs());
 
@@ -126,9 +142,11 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
 
     const poll_wayland = 0;
     const poll_auth = 1;
+    const poll_clock = 2;
 
     lock.pollfds[poll_wayland] = .{ .fd = lock.display.getFd(), .events = posix.POLL.IN, .revents = 0 };
     lock.pollfds[poll_auth] = .{ .fd = -1, .events = 0, .revents = 0 };
+    lock.pollfds[poll_clock] = .{ .fd = -1, .events = 0, .revents = 0 };
 
     const registry = lock.display.getRegistry() catch fatalOom();
     defer registry.destroy();
@@ -142,12 +160,16 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
     if (lock.compositor == null) fatalNotAdvertised(wl.Compositor);
     if (lock.shm == null) fatalNotAdvertised(wl.Shm);
     if (lock.subcompositor == null) fatalNotAdvertised(wl.Subcompositor);
+    if (lock.viewporter == null) fatalNotAdvertised(wp.Viewporter);
+    if (lock.single_pixel == null) fatalNotAdvertised(wp.SinglePixelBufferManagerV1);
     if (lock.session_lock_manager == null) fatalNotAdvertised(ext.SessionLockManagerV1);
 
-    if (lock.idle_notifier == null or
-        lock.single_pixel == null or lock.viewporter == null)
-    {
-        log.info("compositor lacks a protocol the fade to black needs, not fading", .{});
+    lock.createBackgroundBuffers();
+    lock.startClock();
+    if (lock.clock_timer) |t| lock.pollfds[poll_clock] = .{ .fd = t.fd, .events = posix.POLL.IN, .revents = 0 };
+
+    if (lock.idle_notifier == null) {
+        log.info("compositor lacks ext-idle-notify-v1, not fading", .{});
     } else {
         lock.fade = .init(options.fade_duration_s, options.fade_end_s, options.on_black.len > 0);
     }
@@ -190,6 +212,11 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
             lock.display.cancelRead();
         }
 
+        if (lock.pollfds[poll_clock].revents & posix.POLL.IN != 0) {
+            lock.clock_timer.?.acknowledge();
+            lock.updateClock();
+        }
+
         if (lock.in_flight != null and lock.pollfds[poll_auth].revents & posix.POLL.IN != 0) {
             const attempt = lock.in_flight.?;
             lock.in_flight = null;
@@ -226,6 +253,9 @@ fn flushWaylandAndPrepareRead(lock: *Lock) void {
         }
     }
 
+    var it = list.safeIterator(Output, .link, &lock.outputs);
+    while (it.next()) |output| output.renderRow();
+
     while (true) {
         const errno = lock.display.flush();
         switch (errno) {
@@ -250,6 +280,11 @@ fn flushWaylandAndPrepareRead(lock: *Lock) void {
 }
 
 fn deinit(lock: *Lock) void {
+    if (lock.clock_buffer) |b| b.destroy();
+    if (lock.clock_timer) |t| t.deinit();
+    for (lock.bg_buffers) |b| b.wl_buffer.destroy();
+    if (lock.bg_buffers.len > 0) lock.gpa.free(lock.bg_buffers);
+    if (lock.bg_pool) |p| p.destroy();
     if (lock.background) |*bg| bg.deinit(lock.gpa);
     if (lock.compositor) |c| c.destroy();
     if (lock.subcompositor) |s| s.destroy();
@@ -471,8 +506,13 @@ pub fn setCapsLock(lock: *Lock, active: bool) void {
 }
 
 pub fn redrawAll(lock: *Lock) void {
+    const mark_now = lock.mark(lock.nowMs());
     var it = list.safeIterator(Output, .link, &lock.outputs);
-    while (it.next()) |output| output.render(lock);
+    while (it.next()) |output| {
+        output.row_dirty = true;
+        output.placeSpinner(true);
+        output.setMark(lock, mark_now);
+    }
 }
 
 pub fn nowMs(lock: *const Lock) i64 {
@@ -513,14 +553,89 @@ fn tickAnimation(lock: *Lock) void {
     const now = lock.nowMs();
     if (lock.isBlack(now)) return;
     if (!lock.playback.advance(bg, now)) return;
-    bg.show(lock.playback.index) catch |err| {
-        log.warn("background playback stopped: {s}", .{@errorName(err)});
-        lock.playback.finished = true;
-        return;
-    };
+    switch (bg.source) {
+        .frames => lock.bg_slot = lock.playback.index,
+        .video => {
+            // Every slot still held by the compositor: drop this frame.
+            const slot = lock.freeVideoSlot() orelse return;
+            bg.decodeInto(lock.playback.index, slot) catch |err| {
+                log.warn("background playback stopped: {s}", .{@errorName(err)});
+                lock.playback.finished = true;
+                return;
+            };
+            lock.bg_slot = slot;
+        },
+    }
 
     var it = list.safeIterator(Output, .link, &lock.outputs);
-    while (it.next()) |output| output.animate(lock);
+    while (it.next()) |output| output.showBackground();
+}
+
+const BgBuffer = struct {
+    wl_buffer: *wl.Buffer,
+    busy: bool = false,
+
+    fn listener(_: *wl.Buffer, event: wl.Buffer.Event, b: *BgBuffer) void {
+        switch (event) {
+            .release => b.busy = false,
+        }
+    }
+};
+
+fn createBackgroundBuffers(lock: *Lock) void {
+    const bg = lock.background orelse return;
+    if (lock.options.image_mode == .tile) return;
+    lock.createBackgroundBuffersOrFail(bg) catch |err| {
+        log.warn("failed to share the background with the compositor: {s} (using the solid background color instead)", .{@errorName(err)});
+        for (lock.bg_buffers) |b| b.wl_buffer.destroy();
+        if (lock.bg_buffers.len > 0) lock.gpa.free(lock.bg_buffers);
+        lock.bg_buffers = &.{};
+        if (lock.bg_pool) |p| p.destroy();
+        lock.bg_pool = null;
+        lock.background.?.deinit(lock.gpa);
+        lock.background = null;
+    };
+}
+
+fn createBackgroundBuffersOrFail(lock: *Lock, bg: bgimg.Background) !void {
+    lock.bg_pool = try lock.shm.?.createPool(bg.mapping.fd, @intCast(bg.mapping.bytes.len));
+    const buffers = try lock.gpa.alloc(BgBuffer, bg.slots.len);
+    var made: usize = 0;
+    errdefer {
+        for (buffers[0..made]) |b| b.wl_buffer.destroy();
+        lock.gpa.free(buffers);
+    }
+    for (bg.slots, buffers, 0..) |slot, *b, i| {
+        b.* = .{ .wl_buffer = try lock.bg_pool.?.createBuffer(
+            @intCast(bg.slotOffset(i)),
+            @intCast(slot.width),
+            @intCast(slot.height),
+            @intCast(slot.width * 4),
+            if (slot.@"opaque") .xrgb8888 else .argb8888,
+        ) };
+        made += 1;
+    }
+    // Only now: the listeners point into the final slice.
+    for (buffers) |*b| b.wl_buffer.setListener(*BgBuffer, BgBuffer.listener, b);
+    lock.bg_buffers = buffers;
+}
+
+/// The buffer of the current slot, now held by the compositor until its
+/// release (one release for all the surfaces it is attached to).
+pub fn bgBuffer(lock: *Lock) ?*wl.Buffer {
+    if (lock.bg_slot >= lock.bg_buffers.len) return null;
+    const b = &lock.bg_buffers[lock.bg_slot];
+    b.busy = true;
+    return b.wl_buffer;
+}
+
+fn freeVideoSlot(lock: *const Lock) ?usize {
+    for (lock.bg_buffers, 0..) |b, i| {
+        if (i != lock.bg_slot and !b.busy) return i;
+    }
+    // `.tile` has no shared buffers: any other slot (the outputs copy it).
+    if (lock.bg_buffers.len == 0) return (lock.bg_slot + 1) % bgimg.video_slots;
+    return null;
 }
 
 fn tickSpinner(lock: *Lock) void {
@@ -579,21 +694,13 @@ fn createRejectBuffers(lock: *Lock, count: u32, start: spin.Frame) !void {
 
 fn createStrips(lock: *Lock, buffers: []?*wl.Buffer, count: u32, renderer: anytype) !void {
     const strip_pixels = spin.stripWidth(count) * spin.cell;
-    const size = strip_pixels * 4 * buffers.len;
 
-    const fd = try posix.memfd_create("levee-strips", posix.MFD.CLOEXEC);
-    defer _ = system.close(fd);
-    switch (posix.errno(system.ftruncate(fd, @intCast(size)))) {
-        .SUCCESS => {},
-        else => |e| return posix.unexpectedErrno(e),
-    }
-
-    const bytes = try posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
-    defer posix.munmap(bytes);
-    const pixels = mem.bytesAsSlice(u32, bytes);
+    var mapping = try shm_mem.Mapping.create("levee-strips", strip_pixels * 4 * buffers.len);
+    defer mapping.deinit();
+    const pixels = mapping.words();
     for (0..buffers.len) |k| renderer.render(pixels[k * strip_pixels ..][0..strip_pixels], count, k);
 
-    const pool = try lock.shm.?.createPool(fd, @intCast(size));
+    const pool = try lock.shm.?.createPool(mapping.fd, @intCast(mapping.bytes.len));
     defer pool.destroy();
     for (buffers, 0..) |*b, i| {
         const offset = i * strip_pixels * 4;
@@ -645,6 +752,62 @@ fn wake(lock: *Lock) void {
     if (!lock.blanked) return;
     lock.blanked = false;
     command.run(lock.gpa, lock.options.on_wake);
+}
+
+const clock_time_scale = 12;
+const clock_date_scale = 3;
+const clock_gap = 8 * clock_date_scale;
+
+fn startClock(lock: *Lock) void {
+    if (lock.options.clock_time.len == 0 and lock.options.clock_date.len == 0) return;
+    clock.init();
+    lock.clock_timer = clock.Timer.init() catch |err| {
+        log.err("failed to create the clock timer: {s} (not showing the clock)", .{@errorName(err)});
+        return;
+    };
+    lock.updateClock();
+}
+
+fn updateClock(lock: *Lock) void {
+    const timer = lock.clock_timer orelse return;
+    const t = clock.now();
+    var time_buf: [128]u8 = undefined;
+    var date_buf: [128]u8 = undefined;
+    const time = clock.format(&time_buf, lock.options.clock_time, t);
+    const date = clock.format(&date_buf, lock.options.clock_date, t);
+
+    const old = lock.clock_buffer;
+    lock.clock_buffer = null;
+    lock.renderClock(time, date) catch |err| log.err("failed to draw the clock: {s}", .{@errorName(err)});
+    var it = list.safeIterator(Output, .link, &lock.outputs);
+    while (it.next()) |output| output.showClock();
+    if (old) |b| b.destroy();
+
+    timer.arm(clock.nextBoundary(t, clock.perSecond(lock.options.clock_time) or clock.perSecond(lock.options.clock_date)));
+}
+
+fn renderClock(lock: *Lock, time: []const u8, date: []const u8) !void {
+    const time_w = gfx.textWidth(time, clock_time_scale);
+    const date_w = gfx.textWidth(date, clock_date_scale);
+    const time_h: i32 = if (time.len > 0) Font.height * clock_time_scale else 0;
+    const date_h: i32 = if (date.len > 0) Font.height * clock_date_scale else 0;
+    const gap: i32 = if (time_h > 0 and date_h > 0) clock_gap else 0;
+    const width: u31 = @intCast(@max(1, time_w, date_w));
+    const height: u31 = @intCast(@max(1, time_h + gap + date_h));
+
+    var mapping = try shm_mem.Mapping.create("levee-clock", @as(usize, width) * height * 4);
+    defer mapping.deinit();
+    const canvas: gfx.Canvas = .{ .pixels = mapping.words(), .width = width, .height = height };
+    canvas.clear();
+    const color = lock.options.clock_color;
+    canvas.drawText(@divTrunc(width - time_w, 2), 0, time, color, clock_time_scale);
+    canvas.drawText(@divTrunc(width - date_w, 2), time_h + gap, date, color, clock_date_scale);
+
+    const pool = try lock.shm.?.createPool(mapping.fd, @intCast(mapping.bytes.len));
+    defer pool.destroy();
+    lock.clock_buffer = try pool.createBuffer(0, width, height, @as(i32, width) * 4, .argb8888);
+    lock.clock_width = width;
+    lock.clock_height = height;
 }
 
 fn fatalOom() noreturn {
