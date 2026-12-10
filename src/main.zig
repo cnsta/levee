@@ -23,6 +23,9 @@ test {
     _ = @import("reject.zig");
     _ = @import("Config.zig");
     _ = @import("command.zig");
+    _ = @import("shm.zig");
+    _ = @import("clock.zig");
+    _ = @import("Output.zig");
 }
 
 const usage =
@@ -61,6 +64,11 @@ const usage =
     \\  -on-wake <command>         Run this on the next input or exit, e.g.
     \\                             "wlopm --on *". An empty string clears either.
     \\
+    \\  -clock-time <format>       strftime format of the clock's large line
+    \\                             (default "%H:%M"). "" hides it.
+    \\  -clock-date <format>       strftime format of the small line below it
+    \\                             (default "%A %d %B"). "" hides it.
+    \\
 ;
 
 pub fn main(init: process.Init) !void {
@@ -87,6 +95,8 @@ pub fn main(init: process.Init) !void {
         .{ .name = "fade-duration", .kind = .arg },
         .{ .name = "on-black", .kind = .arg },
         .{ .name = "on-wake", .kind = .arg },
+        .{ .name = "clock-time", .kind = .arg },
+        .{ .name = "clock-date", .kind = .arg },
     }).parse(args[1..]) catch {
         std.debug.print("{s}", .{usage});
         process.exit(1);
@@ -147,6 +157,9 @@ pub fn main(init: process.Init) !void {
         .fade_duration_s = config.fade.duration,
         .on_black = config.fade.on_black,
         .on_wake = config.fade.on_wake,
+        .clock_time = config.clock.time,
+        .clock_date = config.clock.date,
+        .clock_color = config.clock.color,
     };
     if (result.flags.@"ready-fd") |raw| {
         options.ready_fd = std.fmt.parseInt(posix.fd_t, raw, 10) catch {
@@ -180,6 +193,8 @@ pub fn main(init: process.Init) !void {
         };
     }
 
+    if (result.flags.@"clock-time") |raw| options.clock_time = raw;
+    if (result.flags.@"clock-date") |raw| options.clock_date = raw;
     if (result.flags.@"fade-end") |raw| options.fade_end_s = parseSeconds(raw);
     if (result.flags.@"fade-duration") |raw| options.fade_duration_s = parseSeconds(raw);
 
@@ -194,6 +209,12 @@ pub fn main(init: process.Init) !void {
     };
     const username = try gpa.dupe(u8, mem.sliceTo(passwd.pw_name, 0));
     defer gpa.free(username);
+
+    if (@import("build_options").test_auth) {
+        log.warn("TEST BUILD: PAM is bypassed, the password is '{s}'. Never use this binary as a locker.", .{
+            @import("auth.zig").test_password,
+        });
+    }
 
     try Lock.run(gpa, init.io, username, options);
 }
