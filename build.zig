@@ -41,19 +41,76 @@ pub fn build(b: *std.Build) void {
     });
     addNixIncludePaths(b, vpx);
 
+    const ctime = b.addTranslateC(.{
+        .root_source_file = b.path("src/time.h"),
+        .optimize = optimize,
+        .target = target,
+        .link_libc = true,
+    });
+    addNixIncludePaths(b, ctime);
+
+    const test_auth = b.option(
+        bool,
+        "test-auth",
+        "Also build levee-test-auth, which accepts only the password 'levee-test' " ++
+            "instead of asking PAM. For nested test sessions only, never install it.",
+    ) orelse false;
+
+    const deps: Deps = .{
+        .wayland = wayland,
+        .xkbcommon = xkbcommon,
+        .zigimg = zigimg,
+        .pam = pam.createModule(),
+        .vpx = vpx.createModule(),
+        .ctime = ctime.createModule(),
+    };
+
+    const exe = addLevee(b, "levee", target, optimize, deps, false);
+    b.installArtifact(exe);
+    if (test_auth) b.installArtifact(addLevee(b, "levee-test-auth", target, optimize, deps, true));
+
+    b.installLibFile("pam.d/levee", "pam.d/levee");
+
+    const test_step = b.step("test", "Run unit tests");
+    const tests = b.addTest(.{ .root_module = exe.root_module });
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+}
+
+const Deps = struct {
+    wayland: *std.Build.Module,
+    xkbcommon: *std.Build.Module,
+    zigimg: *std.Build.Module,
+    pam: *std.Build.Module,
+    vpx: *std.Build.Module,
+    ctime: *std.Build.Module,
+};
+
+fn addLevee(
+    b: *std.Build,
+    name: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    deps: Deps,
+    test_auth: bool,
+) *std.Build.Step.Compile {
+    const options = b.addOptions();
+    options.addOption(bool, "test_auth", test_auth);
+
     const exe = b.addExecutable(.{
-        .name = "levee",
+        .name = name,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "wayland", .module = wayland },
-                .{ .name = "xkbcommon", .module = xkbcommon },
-                .{ .name = "zigimg", .module = zigimg },
-                .{ .name = "pam", .module = pam.createModule() },
-                .{ .name = "vpx", .module = vpx.createModule() },
+                .{ .name = "wayland", .module = deps.wayland },
+                .{ .name = "xkbcommon", .module = deps.xkbcommon },
+                .{ .name = "zigimg", .module = deps.zigimg },
+                .{ .name = "pam", .module = deps.pam },
+                .{ .name = "vpx", .module = deps.vpx },
+                .{ .name = "ctime", .module = deps.ctime },
+                .{ .name = "build_options", .module = options.createModule() },
             },
         }),
     });
@@ -64,13 +121,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.linkSystemLibrary("xkbcommon", .{});
     exe.root_module.linkSystemLibrary("pam", .{});
     exe.root_module.linkSystemLibrary("vpx", .{});
-    b.installArtifact(exe);
-
-    b.installLibFile("pam.d/levee", "pam.d/levee");
-
-    const test_step = b.step("test", "Run unit tests");
-    const tests = b.addTest(.{ .root_module = exe.root_module });
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    return exe;
 }
 
 fn addNixIncludePaths(b: *std.Build, tc: *std.Build.Step.TranslateC) void {
