@@ -11,6 +11,7 @@ const bgimg = @import("background.zig");
 background: Background = .{},
 colors: Colors = .{},
 fade: Fade = .{},
+clock: Clock = .{},
 ignore_empty_password: bool = false,
 
 pub const Background = struct {
@@ -39,6 +40,12 @@ pub const Fade = struct {
     on_black: []const []const u8 = &.{},
     /// run on the first input after `on_black` ran, or when levee exits.
     on_wake: []const []const u8 = &.{},
+};
+
+pub const Clock = struct {
+    time: []const u8 = "%H:%M",
+    date: []const u8 = "%A %d %B",
+    color: u24 = 0x93a1a1,
 };
 
 pub const Loaded = struct {
@@ -150,6 +157,18 @@ test "a partial config leaves the rest at defaults" {
     try testing.expectEqual(@as(u24, 0xff0000), c.colors.fail);
     try testing.expectEqual(@as(u24, 0x93a1a1), c.colors.verifying);
     try testing.expectEqual(@as(u32, 20), c.fade.end);
+    try testing.expectEqualStrings("%H:%M", c.clock.time);
+}
+
+test "the clock can be hidden line by line" {
+    var report: ?[]const u8 = null;
+    var loaded = (try parse(testing.allocator,
+        \\.{ .clock = .{ .date = "", .color = 0xffffff } }
+    , &report)).?;
+    defer loaded.deinit();
+    try testing.expectEqualStrings("%H:%M", loaded.config.clock.time);
+    try testing.expectEqualStrings("", loaded.config.clock.date);
+    try testing.expectEqual(@as(u24, 0xffffff), loaded.config.clock.color);
 }
 
 test "unknown fields and wrong types are reported, not defaulted" {
