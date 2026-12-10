@@ -21,6 +21,7 @@ wl_keyboard: ?*wl.Keyboard = null,
 xkb_state: ?*xkb.State = null,
 idle_notification: ?*ext.IdleNotificationV1 = null,
 idle: bool = false,
+repeat: Repeat = .{},
 
 link: wl.list.Link,
 
@@ -110,9 +111,11 @@ fn pointerListener(wl_pointer: *wl.Pointer, event: wl.Pointer.Event, _: ?*anyopa
 
 fn keyboardListener(_: *wl.Keyboard, event: wl.Keyboard.Event, seat: *Seat) void {
     switch (event) {
-        .enter, .leave => {},
+        .enter => {},
+        .leave => seat.repeat.stop(),
         .keymap => |ev| {
             defer _ = system.close(ev.fd);
+            seat.repeat.stop();
 
             if (ev.size == 0) {
                 log.err("empty keymap", .{});
@@ -177,60 +180,152 @@ fn keyboardListener(_: *wl.Keyboard, event: wl.Keyboard.Event, seat: *Seat) void
             }
         },
         .key => |ev| {
-            if (ev.state != .pressed) return;
+            const keycode = ev.key + 8;
+            if (ev.state != .pressed) {
+                if (seat.repeat.key == keycode) seat.repeat.stop();
+                return;
+            }
+            // A new press replaces the held key, or ends repeating.
+            seat.repeat.stop();
             if (seat.lock.state != .locked) return;
-
             const xkb_state = seat.xkb_state orelse return;
 
-            const keycode = ev.key + 8;
-
-            const keysym = xkb_state.keyGetOneSym(keycode);
-            if (keysym == .NoSymbol) return;
-
-            const lock = seat.lock;
-            switch (@backingInt(keysym)) {
-                @backingInt(xkb.Keysym.Return), @backingInt(xkb.Keysym.KP_Enter) => {
-                    lock.submitPassword();
-                    return;
-                },
-                @backingInt(xkb.Keysym.Escape) => {
-                    lock.secret.clear();
-                    lock.setColor(.init);
-                    return;
-                },
-                @backingInt(xkb.Keysym.u), @backingInt(xkb.Keysym.c) => {
-                    const ctrl_active = xkb_state.modNameIsActive(
-                        xkb.names.mod.ctrl,
-                        @fromBackingInt(@intCast(xkb.State.Component.mods_depressed | xkb.State.Component.mods_latched)),
-                    ) == 1;
-                    if (ctrl_active) {
-                        lock.secret.clear();
-                        lock.setColor(.init);
-                        return;
-                    }
-                },
-                @backingInt(xkb.Keysym.BackSpace) => {
-                    lock.secret.backspace();
-                    if (lock.secret.isEmpty()) {
-                        lock.setColor(.init);
-                    } else {
-                        lock.redrawAll();
-                    }
-                    return;
-                },
-                else => {},
-            }
-
-            var scratch: [4]u8 = undefined;
-            const len = xkb_state.keyGetUtf8(keycode, &scratch);
-            if (len > 0) {
-                lock.secret.append(scratch[0..len]);
-                switch (lock.color) {
-                    .init, .input_alt, .fail, .verifying => lock.setColor(.input),
-                    .input => lock.setColor(.input_alt),
-                }
+            if (seat.handleKey(xkb_state, keycode) and xkb_state.getKeymap().keyRepeats(keycode) == 1) {
+                seat.repeat.start(keycode, seat.lock.nowMs());
             }
         },
-        .repeat_info => {},
+        .repeat_info => |ev| seat.repeat.configure(ev.rate, ev.delay),
     }
+}
+
+/// Act on a pressed (or repeated) key. True if holding it should repeat it:
+/// Backspace and text do, Enter/Escape/Ctrl-U don't.
+fn handleKey(seat: *Seat, xkb_state: *xkb.State, keycode: xkb.Keycode) bool {
+    const keysym = xkb_state.keyGetOneSym(keycode);
+    if (keysym == .NoSymbol) return false;
+
+    const lock = seat.lock;
+    switch (@backingInt(keysym)) {
+        @backingInt(xkb.Keysym.Return), @backingInt(xkb.Keysym.KP_Enter) => {
+            lock.submitPassword();
+            return false;
+        },
+        @backingInt(xkb.Keysym.Escape) => {
+            lock.secret.clear();
+            lock.setColor(.init);
+            return false;
+        },
+        @backingInt(xkb.Keysym.u), @backingInt(xkb.Keysym.c) => {
+            const ctrl_active = xkb_state.modNameIsActive(
+                xkb.names.mod.ctrl,
+                @fromBackingInt(@intCast(xkb.State.Component.mods_depressed | xkb.State.Component.mods_latched)),
+            ) == 1;
+            if (ctrl_active) {
+                lock.secret.clear();
+                lock.setColor(.init);
+                return false;
+            }
+        },
+        @backingInt(xkb.Keysym.BackSpace) => {
+            lock.secret.backspace();
+            if (lock.secret.isEmpty()) {
+                lock.setColor(.init);
+            } else {
+                lock.redrawAll();
+            }
+            return true;
+        },
+        else => {},
+    }
+
+    var scratch: [4]u8 = undefined;
+    const len = xkb_state.keyGetUtf8(keycode, &scratch);
+    if (len == 0) return false;
+    lock.secret.append(scratch[0..len]);
+    switch (lock.color) {
+        .init, .input_alt, .fail, .verifying => lock.setColor(.input),
+        .input => lock.setColor(.input_alt),
+    }
+    return true;
+}
+
+/// Fire the held key if its repeat is due (called from `Lock`'s loop).
+pub fn tickRepeat(seat: *Seat, now_ms: i64) void {
+    const key = seat.repeat.due(now_ms) orelse return;
+    const xkb_state = seat.xkb_state orelse return seat.repeat.stop();
+    if (seat.lock.state != .locked or !seat.handleKey(xkb_state, key)) seat.repeat.stop();
+}
+
+/// Client-side key repeat, paced as `wl_keyboard.repeat_info` asks.
+pub const Repeat = struct {
+    /// keys per second; 0 = the compositor wants no repeat.
+    rate: i32 = 25,
+    delay_ms: i32 = 600,
+    /// the held xkb keycode.
+    key: ?u32 = null,
+    next_ms: i64 = 0,
+
+    pub fn configure(r: *Repeat, rate: i32, delay_ms: i32) void {
+        r.rate = rate;
+        r.delay_ms = @max(0, delay_ms);
+        if (rate <= 0) r.stop();
+    }
+
+    pub fn start(r: *Repeat, key: u32, now_ms: i64) void {
+        if (r.rate <= 0) return;
+        r.key = key;
+        r.next_ms = now_ms + r.delay_ms;
+    }
+
+    pub fn stop(r: *Repeat) void {
+        r.key = null;
+    }
+
+    pub fn timeoutMs(r: Repeat, now_ms: i64) ?i32 {
+        if (r.key == null) return null;
+        return @intCast(std.math.clamp(r.next_ms - now_ms, 0, std.math.maxInt(i32)));
+    }
+
+    /// The held key if it repeats now. Schedules the next repeat; a late
+    /// wakeup fires once, not a burst.
+    pub fn due(r: *Repeat, now_ms: i64) ?u32 {
+        const key = r.key orelse return null;
+        if (now_ms < r.next_ms) return null;
+        const interval: i64 = @max(1, @divTrunc(1000, r.rate));
+        r.next_ms += interval;
+        if (r.next_ms <= now_ms) r.next_ms = now_ms + interval;
+        return key;
+    }
+};
+
+test "Repeat: waits the delay, then fires at the rate" {
+    var r: Repeat = .{};
+    r.configure(25, 600);
+    r.start(30, 1000);
+    try std.testing.expectEqual(@as(?i32, 600), r.timeoutMs(1000));
+    try std.testing.expectEqual(@as(?u32, null), r.due(1599));
+    try std.testing.expectEqual(@as(?u32, 30), r.due(1600));
+    try std.testing.expectEqual(@as(?i32, 40), r.timeoutMs(1600));
+    try std.testing.expectEqual(@as(?u32, null), r.due(1639));
+    try std.testing.expectEqual(@as(?u32, 30), r.due(1640));
+}
+
+test "Repeat: a late wakeup fires once, then keeps the pace" {
+    var r: Repeat = .{};
+    r.configure(10, 0);
+    r.start(30, 0);
+    try std.testing.expectEqual(@as(?u32, 30), r.due(5000));
+    try std.testing.expectEqual(@as(?u32, null), r.due(5001));
+    try std.testing.expectEqual(@as(?i32, 100), r.timeoutMs(5000));
+}
+
+test "Repeat: rate 0 disables it, stop ends it" {
+    var r: Repeat = .{};
+    r.configure(0, 600);
+    r.start(30, 0);
+    try std.testing.expectEqual(@as(?i32, null), r.timeoutMs(0));
+    r.configure(25, 600);
+    r.start(30, 0);
+    r.stop();
+    try std.testing.expectEqual(@as(?u32, null), r.due(10_000));
 }

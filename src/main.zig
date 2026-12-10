@@ -25,6 +25,7 @@ test {
     _ = @import("command.zig");
     _ = @import("shm.zig");
     _ = @import("clock.zig");
+    _ = @import("Seat.zig");
     _ = @import("Output.zig");
 }
 

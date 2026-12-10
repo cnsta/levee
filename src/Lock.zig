@@ -239,6 +239,7 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
         lock.tickFade();
         lock.tickSpinner();
         lock.tickReject();
+        lock.tickRepeat();
     }
 
     const errno = lock.display.roundtrip();
@@ -531,7 +532,17 @@ fn pollTimeoutMs(lock: *Lock) i32 {
     for (timeouts) |t| {
         if (t) |ms| min = @min(min orelse ms, ms);
     }
+    var it = lock.seats.iterator(.forward);
+    while (it.next()) |seat| {
+        if (seat.repeat.timeoutMs(now)) |ms| min = @min(min orelse ms, ms);
+    }
     return min orelse -1;
+}
+
+fn tickRepeat(lock: *Lock) void {
+    const now = lock.nowMs();
+    var it = list.safeIterator(Seat, .link, &lock.seats);
+    while (it.next()) |seat| seat.tickRepeat(now);
 }
 
 fn animationTimeoutMs(lock: *Lock, now: i64) ?i32 {
