@@ -72,7 +72,7 @@ pub fn clear(secret: *Secret) void {
     secret.len = 0;
 }
 
-test "append respects the cap without signalling it" {
+test "append respects the cap without signaling it" {
     var secret: Secret = .{};
 
     secret.append("hunter2");

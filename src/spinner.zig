@@ -183,7 +183,7 @@ test "Spinner: frames advance on interval boundaries and wrap per cycle" {
     try testing.expectEqual(@as(?i64, null), s.cycleEndMs());
 }
 
-test "renderStar: solid centre, clear corners, tips reach out, premultiplied" {
+test "renderStar: solid center, clear corners, tips reach out, premultiplied" {
     var tile: [tile_pixels]u32 = undefined;
     renderStar(&tile, six, 0x6faad1);
 

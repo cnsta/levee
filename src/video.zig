@@ -248,7 +248,7 @@ test "create rejects garbage without leaking" {
     try testing.expectError(error.Malformed, create(testing.allocator, owned, true));
 }
 
-test "Matrix: limited-range black, white and grey, full-range passthrough" {
+test "Matrix: limited-range black, white and gray, full-range passthrough" {
     const bt709 = Matrix.init(0.2126, 0.0722, false);
     try testing.expectEqual([3]u8{ 0, 0, 0 }, bt709.toRgb(16, 128, 128));
     try testing.expectEqual([3]u8{ 255, 255, 255 }, bt709.toRgb(235, 128, 128));

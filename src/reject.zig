@@ -196,15 +196,15 @@ test "Bang: m=0 is the star, m=1 is a stem over a dot with a gap" {
     try testing.expectEqual(@as(u8, 0), cov[c * cell]);
 }
 
-test "colour: verifying at the start, fail from the fade on" {
+test "color: verifying at the start, fail from the fade on" {
     const c = try testing.allocator.create(Coverage);
     defer testing.allocator.destroy(c);
     renderCoverage(c);
 
     var strip: [tile_pixels]u32 = undefined;
-    const centre = (cell / 2 + 2) * cell + cell / 2;
+    const center = (cell / 2 + 2) * cell + cell / 2;
     renderStrip(&strip, 1, 0, 0, 0x0000ff, 0xff0000, c);
-    try testing.expectEqual(@as(u32, 0xff0000ff), strip[centre]);
+    try testing.expectEqual(@as(u32, 0xff0000ff), strip[center]);
 
     const dot = @as(usize, @intFromFloat(cell / 2 + Bang.dot_y)) * cell + cell / 2;
     renderStrip(&strip, 1, fade_start_ms / interval_ms - 1, 0, 0x0000ff, 0xff0000, c);
