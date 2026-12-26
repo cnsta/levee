@@ -12,8 +12,7 @@ levee reads `$XDG_CONFIG_HOME/levee/config.zon` (default `~/.config/levee/`)
 each time it locks. Every field is optional, and
 [`example-config.zon`](example-config.zon) shows them all.
 
-Installation, every option, the command-line flags and the compositor
-requirements are in [delta's docs](https://docs.cnst.dev/delta/levee/).
+Everything else is in [delta's docs](https://docs.cnst.dev/delta/levee/).
 
 ### Development
 

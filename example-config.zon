@@ -1,13 +1,13 @@
 // levee reads $XDG_CONFIG_HOME/levee/config.zon (default ~/.config/levee/)
-// when it locks, `levee -config <path>` picks another file. Every field is
+// when it locks. `levee -config <path>` picks another file. Every field is
 // optional, and command-line flags override it. A broken file is logged and
-// ignored: levee still locks with its defaults.
+// ignored, so levee still locks with its defaults.
 .{
     .background = .{
-        // An image (png, bmp, tga, qoi, jpeg, gif, gifs animate) or a VP8/VP9
-        // .mp4 video, which loops. Picked by content, not the extension. `~/`
-        // is your home, a relative path is relative to this file. Leave it out
-        // for a solid `color`.
+        // An image (png, bmp, tga, qoi, jpeg, gif) or a VP8/VP9 .mp4. Videos
+        // loop, gifs repeat as often as the file says. Picked by content, not
+        // the extension. `~/` is your home, and a relative path starts at this
+        // file's directory. Leave it out for a solid `color`.
         .path = "~/Pictures/wallpaper.mp4",
         // fill, fit, stretch, center or tile.
         .mode = .fill,
@@ -20,18 +20,17 @@
         .input_alt = 0x93a1a1,
         // The stars while the password is checked.
         .verifying = 0x93a1a1,
-        // A wrong password: the stars turn into this color's `!`.
+        // After a wrong password the stars turn into `!` in this color.
         .fail = 0xdc322f,
     },
-    // The fade lasts `duration` seconds and finishes `end` idle seconds after
-    // locking, so it starts at `end` minus `duration`: `.end = 180` with
-    // `.duration = 20` starts fading at 160 s and is black at 180 s. Any input
-    // snaps back and restarts the count.
+    // The screen fades to black over `duration` seconds and is fully black
+    // after `end` idle seconds: `.end = 180` with `.duration = 20` starts at
+    // 160 s. Any input snaps back and restarts the count. `.end = 0` turns
+    // off the fade, and `.on_black` with it.
     .fade = .{
-        // Idle seconds at which the screen is fully black.
         .end = 20,
-        // Seconds the fade lasts, ending at `end` (capped at it), 0 skips the
-        // fade (black at once at `end`).
+        // Capped at `end`. 0 skips the fade: black at once at `end` if
+        // `.on_black` is set, otherwise the screen stays on.
         .duration = 20,
         // Run at black and on the next input (or exit). No shell: a program
         // and its arguments. The NixOS module passes wlopm here as flags,
@@ -40,8 +39,8 @@
         .on_wake = .{ "wlopm", "--on", "*" },
     },
     // A clock above the password: two lines in strftime format (`man
-    // strftime`), in your time zone; "" hides a line. With %S or %T it
-    // updates every second, else every minute.
+    // strftime`), in your time zone. "" hides a line. It updates every second
+    // if a format shows seconds, else every minute.
     .clock = .{
         .time = "%H:%M",
         .date = "%A %d %B",
