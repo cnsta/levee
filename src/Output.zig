@@ -294,17 +294,18 @@ pub fn canAnimate(output: *const Output) bool {
 
 // --- password row
 
-const text_scale: f32 = 3.0;
-const advance: f32 = (Font.width + 1) * text_scale;
-const asterisk_ink_centre: f32 = 3.5;
-const glyph_h: f32 = Font.height * text_scale;
+const text_size = 48;
+const advance: f32 = Font.advance(text_size);
+/// From the top of an asterisk's cell to the middle of its ink. Across, the ink
+/// is centered.
+const asterisk_center_y: f32 = 18.5;
 
 comptime {
     std.debug.assert(spinner.cell == advance);
 }
 
-/// Where the asterisks and the caps label sit: the asterisks are centred at
-/// 60% of the height, the label a gap above them.
+/// Where the asterisks and the caps label sit: the asterisks are centered just
+/// above 60% of the height, the label a gap above them.
 const RowLayout = struct {
     /// top of the row subsurface (= top of the caps label), output coords.
     top: i32,
@@ -317,13 +318,13 @@ const RowLayout = struct {
     fn of(width: u31, height: u31) RowLayout {
         const h: f32 = @floatFromInt(height);
         const min_dim: f32 = @floatFromInt(@min(width, height));
-        const stars = h * 0.6 - glyph_h / 2.0;
-        const caps = stars - min_dim * 0.05 - glyph_h;
+        const stars = h * 0.6 - 6 - asterisk_center_y;
+        const caps = stars - min_dim * 0.05 - Font.baseline(text_size);
         const top: i32 = @intFromFloat(@floor(caps));
         const stars_y: i32 = @as(i32, @intFromFloat(@floor(stars))) - top;
         return .{
             .top = top,
-            .height = @intCast(stars_y + @as(i32, @intFromFloat(glyph_h))),
+            .height = @intCast(stars_y + Font.lineHeight(text_size)),
             .stars_y = stars_y,
             .stars_y_abs = stars,
         };
@@ -357,20 +358,19 @@ pub fn renderRow(output: *Output) void {
     canvas.clear();
 
     const cx: f32 = @as(f32, @floatFromInt(output.width)) / 2.0;
-    const scale: i32 = @intFromFloat(text_scale);
 
     const dot_count = std.unicode.utf8CountCodepoints(lock.secret.slice()) catch lock.secret.len;
     const start_x = rowStartX(cx, dot_count);
     for (0..dot_count) |i| {
         const x = start_x + advance * @as(f32, @floatFromInt(i));
         if (x > @as(f32, @floatFromInt(output.width))) break;
-        canvas.drawGlyph(@intFromFloat(x), layout.stars_y, '*', lock.rgb(lock.color), scale);
+        canvas.drawGlyph(@intFromFloat(x), layout.stars_y, '*', lock.rgb(lock.color), text_size);
     }
 
     if (lock.caps_lock) {
         const label = "CAPS LOCK";
-        const w = gfx.textWidth(label, scale);
-        canvas.drawText(@as(i32, @intFromFloat(cx)) - @divTrunc(w, 2), 0, label, label_color, scale);
+        const w = gfx.textWidth(label, text_size);
+        canvas.drawText(@as(i32, @intFromFloat(cx)) - @divTrunc(w, 2), 0, label, label_color, text_size);
     }
 
     buffer.busy = true;
@@ -382,20 +382,19 @@ pub fn renderRow(output: *Output) void {
 const label_color: gfx.Color = 0x93a1a1;
 
 fn rowStartX(cx: f32, count: usize) f32 {
-    const row_width = @as(f32, @floatFromInt(count)) * advance - text_scale;
-    return cx - row_width / 2.0;
+    return cx - @as(f32, @floatFromInt(count)) * advance / 2.0;
 }
 
 // --- clock
 
-/// Show the lock's current clock buffer, centered at 30% of the height.
+/// Show the lock's current clock buffer, its text centered at 30% of the height.
 pub fn showClock(output: *Output) void {
     if (!output.configured) return;
     const child = output.clock orelse return;
     const lock = output.lock;
     const pos: [2]i32 = .{
         @divTrunc(@as(i32, output.width) - lock.clock_width, 2),
-        @as(i32, @intFromFloat(@as(f32, @floatFromInt(output.height)) * 0.3)) - @divTrunc(@as(i32, lock.clock_height), 2),
+        @as(i32, @intFromFloat(@as(f32, @floatFromInt(output.height)) * 0.3)) - lock.clock_center,
     };
     if (output.clock_pos == null or output.clock_pos.?[0] != pos[0] or output.clock_pos.?[1] != pos[1]) {
         output.clock_pos = pos;
@@ -421,10 +420,9 @@ pub fn placeSpinner(output: *Output, commit_parent: bool) void {
     const child = output.spin orelse return;
     const layout = RowLayout.of(output.width, output.height);
     const cx: f32 = @as(f32, @floatFromInt(output.width)) / 2.0;
-    const ink: f32 = asterisk_ink_centre * text_scale - spinner.cell / 2;
     const pos: [2]i32 = .{
-        @intFromFloat(@floor(rowStartX(cx, output.lock.spinner_count) + ink)),
-        @intFromFloat(@floor(layout.stars_y_abs + ink)),
+        @intFromFloat(@floor(rowStartX(cx, output.lock.spinner_count))),
+        @intFromFloat(@floor(layout.stars_y_abs + asterisk_center_y - spinner.cell / 2)),
     };
     if (output.spin_pos) |old| if (old[0] == pos[0] and old[1] == pos[1]) return;
     output.spin_pos = pos;
@@ -542,8 +540,14 @@ const ShmDoubleBuffer = struct {
 test "RowLayout: the label sits above the asterisks, all inside the row" {
     for ([_][2]u31{ .{ 1280, 720 }, .{ 3840, 2160 }, .{ 1080, 1920 }, .{ 200, 100 } }) |size| {
         const l = RowLayout.of(size[0], size[1]);
-        try std.testing.expect(l.stars_y >= @as(i32, @intFromFloat(glyph_h)));
-        try std.testing.expectEqual(@as(i32, l.height), l.stars_y + @as(i32, @intFromFloat(glyph_h)));
+        try std.testing.expect(l.stars_y >= Font.baseline(text_size));
+        try std.testing.expectEqual(@as(i32, l.height), l.stars_y + Font.lineHeight(text_size));
         try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(l.stars_y_abs))), l.top + l.stars_y);
     }
+}
+
+test "asterisk_center_y is the middle of the asterisk's ink" {
+    const glyph: Font.Glyph = .init('*', text_size);
+    const middle = @as(f32, @floatFromInt(glyph.top + glyph.bottom)) / 2;
+    try std.testing.expectApproxEqAbs(asterisk_center_y, middle, 0.5);
 }

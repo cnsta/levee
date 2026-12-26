@@ -70,6 +70,7 @@ pub fn build(b: *std.Build) void {
     if (test_auth) b.installArtifact(addLevee(b, "levee-test-auth", target, optimize, deps, true));
 
     b.installLibFile("pam.d/levee", "pam.d/levee");
+    b.installFile("src/render/OFL.txt", "share/licenses/levee/OFL.txt");
 
     const test_step = b.step("test", "Run unit tests");
     const tests = b.addTest(.{ .root_module = exe.root_module });

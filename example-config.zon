@@ -20,7 +20,7 @@
         .input_alt = 0x93a1a1,
         // The stars while the password is checked.
         .verifying = 0x93a1a1,
-        // A wrong password: the stars turn into this colour's `!`.
+        // A wrong password: the stars turn into this color's `!`.
         .fail = 0xdc322f,
     },
     // The fade lasts `duration` seconds and finishes `end` idle seconds after

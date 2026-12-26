@@ -6,31 +6,14 @@ This project is made to integrate with my
 
 Status: Works but I'd say still alpha; I daily drive it.
 
-### Configuration
+## Configuration
 
 levee reads `$XDG_CONFIG_HOME/levee/config.zon` (default `~/.config/levee/`)
-each time it locks; `-config <path>` picks another file and command-line flags
-override it. Every field is optional, and a broken file is logged and ignored.
-See [`example-config.zon`](example-config.zon) for every option.
+each time it locks. Every field is optional, and
+[`example-config.zon`](example-config.zon) shows them all.
 
-The background is a solid color unless `.background.path` names an image (png,
-bmp, tga, qoi, jpeg, gif) or a VP8/VP9 `.mp4`, which loops. Video is detected
-from the file's content, so nothing else needs enabling.
-
-`.fade.on_black`/`.fade.on_wake` run a command when the fade reaches black and
-on the next input, e.g. `wlopm --off *`/`wlopm --on *`. The NixOS module's
-wrapper passes those two as flags (`-on-black`/`-on-wake`), which win over the
-config.
-
-A clock sits above the password: `.clock.time` (default `%H:%M`) and
-`.clock.date` (default `%A %d %B`) are `strftime` formats in your time zone, and
-`""` hides a line (`-clock-time`/`-clock-date` on the command line). It updates
-every minute, or every second when a format shows seconds, and stays right after
-a suspend or a clock change.
-
-levee needs a compositor with `ext-session-lock-v1`, `wl_subcompositor`,
-`wp_viewporter` and `wp_single_pixel_buffer_manager_v1` (every wlroots
-compositor has them). The fade also needs `ext-idle-notify-v1`.
+Installation, every option, the command-line flags and the compositor
+requirements are in [delta's docs](https://docs.cnst.dev/delta/levee/).
 
 ### Development
 
@@ -49,3 +32,10 @@ but the core is still there.
 
 If you're looking for an actual general purpose wayland screenlocker, use
 [waylock](https://isaacfreund.com/software/waylock).
+
+### License
+
+0BSD. The font is converted from
+[Iosevka](https://github.com/be5invis/Iosevka) Term Slab:
+`src/render/font_data.zig` is under the SIL Open Font License 1.1
+(`src/render/OFL.txt`).

@@ -76,40 +76,46 @@ pub const Canvas = struct {
         }
     }
 
-    pub fn drawGlyph(canvas: Canvas, x0: i32, y0: i32, ch: u8, color: Color, scale: i32) void {
-        const rows = Font.glyph(ch) orelse return;
-        for (rows, 0..) |row, ry| {
-            var col: usize = 0;
-            while (col < Font.width) : (col += 1) {
-                const bit: u3 = @intCast(Font.width - 1 - col);
-                if (row & (@as(u8, 1) << bit) != 0) {
-                    canvas.fillRect(
-                        x0 + @as(i32, @intCast(col)) * scale,
-                        y0 + @as(i32, @intCast(ry)) * scale,
-                        scale,
-                        scale,
-                        color,
-                    );
-                }
+    /// Antialiased against transparency, for a cleared canvas.
+    pub fn drawGlyph(canvas: Canvas, x0: i32, y0: i32, ch: u8, color: Color, size: u16) void {
+        const glyph: Font.Glyph = .init(ch, size);
+        var buf: [Font.advance(Font.max_size)]u8 = undefined;
+        const coverage = buf[0..glyph.width];
+        for (glyph.top..glyph.bottom) |row| {
+            const y = y0 + @as(i32, @intCast(row));
+            if (y < 0 or y >= canvas.height) continue;
+            const line = canvas.pixels[@as(usize, @intCast(y)) * canvas.width ..][0..canvas.width];
+            glyph.row(row, coverage);
+            for (coverage, 0..) |alpha, col| {
+                const x = x0 + @as(i32, @intCast(col));
+                if (alpha == 0 or x < 0 or x >= canvas.width) continue;
+                line[@intCast(x)] = premultiplied(color, alpha);
             }
         }
     }
 
-    pub fn drawText(canvas: Canvas, x0: i32, y0: i32, text: []const u8, color: Color, scale: i32) void {
+    pub fn drawText(canvas: Canvas, x0: i32, y0: i32, text: []const u8, color: Color, size: u16) void {
         var x = x0;
-        for (text) |ch| {
-            canvas.drawGlyph(x, y0, ch, color, scale);
-            x += (Font.width + 1) * scale;
-        }
+        var chars: Font.Chars = .{ .text = text };
+        while (chars.next()) |ch| : (x += Font.advance(size)) canvas.drawGlyph(x, y0, ch, color, size);
     }
 };
 
 const opaque_alpha: u32 = 0xff00_0000;
 
-pub fn textWidth(text: []const u8, scale: i32) i32 {
-    if (text.len == 0) return 0;
-    const advance = (Font.width + 1) * scale;
-    return @as(i32, @intCast(text.len)) * advance - scale;
+fn premultiplied(color: Color, alpha: u8) u32 {
+    const a: u32 = alpha;
+    const r = (channel(color, 16) * a + 127) / 255;
+    const g = (channel(color, 8) * a + 127) / 255;
+    const b = (channel(color, 0) * a + 127) / 255;
+    return a << 24 | r << 16 | g << 8 | b;
+}
+
+pub fn textWidth(text: []const u8, size: u16) i32 {
+    var width: i32 = 0;
+    var chars: Font.Chars = .{ .text = text };
+    while (chars.next()) |_| width += Font.advance(size);
+    return width;
 }
 
 fn normalizeAngle(a: f32) f32 {
@@ -151,23 +157,33 @@ test "blend clamps coverage outside [0, 1]" {
     try testing.expectEqual(blend(0xffffff, 0x000000, 0.0), blend(0xffffff, 0x000000, -5.0));
 }
 
-test "drawn pixels are opaque over a cleared canvas" {
-    var buf: [Font.height * Font.width]u32 = undefined;
-    const canvas: Canvas = .{ .pixels = &buf, .width = Font.width, .height = Font.height };
+test "glyphs are premultiplied: solid inside, blended at the edges" {
+    const size = 48;
+    var buf: [Font.advance(size) * Font.lineHeight(size)]u32 = undefined;
+    const canvas: Canvas = .{ .pixels = &buf, .width = Font.advance(size), .height = Font.lineHeight(size) };
     canvas.clear();
-    canvas.drawGlyph(0, 0, '*', 0x123456, 1);
-    var drawn: usize = 0;
+    canvas.drawGlyph(0, 0, '*', 0xff0000, size);
+    var solid: usize = 0;
+    var blended: usize = 0;
     for (buf) |px| {
         if (px == 0) continue;
-        try testing.expectEqual(@as(u32, 0xff123456), px);
-        drawn += 1;
+        try testing.expectEqual(px >> 24, (px >> 16) & 0xff);
+        try testing.expectEqual(@as(u32, 0), px & 0xffff);
+        if (px == 0xffff0000) solid += 1 else blended += 1;
     }
-    try testing.expect(drawn > 0);
+    try testing.expect(solid > 0 and blended > 0);
 }
 
-test "textWidth is zero for an empty string and grows by one advance per glyph" {
-    try testing.expectEqual(@as(i32, 0), textWidth("", 2));
-    const one = textWidth("A", 2);
-    const two = textWidth("AA", 2);
-    try testing.expectEqual(one + (Font.width + 1) * 2, two);
+test "text is clipped to the canvas" {
+    var buf: [40 * 20]u32 = undefined;
+    const canvas: Canvas = .{ .pixels = &buf, .width = 40, .height = 20 };
+    canvas.clear();
+    canvas.drawText(-30, -20, "W@g#W@g#", 0xffffff, 48);
+    try testing.expect(std.mem.indexOfNone(u32, &buf, &.{0}) != null);
+}
+
+test "textWidth is one advance per character, not per byte" {
+    try testing.expectEqual(@as(i32, 0), textWidth("", 48));
+    try testing.expectEqual(@as(i32, 24), textWidth("A", 48));
+    try testing.expectEqual(@as(i32, 72), textWidth("l\u{f6}r", 48));
 }

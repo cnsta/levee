@@ -86,7 +86,7 @@ reject_buffers: [rej.frame_count]?*wl.Buffer = @splat(null),
 clock_timer: ?clock.Timer = null,
 clock_buffer: ?*wl.Buffer = null,
 clock_width: u31 = 0,
-clock_height: u31 = 0,
+clock_center: i32 = 0,
 
 pollfds: [3]posix.pollfd,
 
@@ -765,9 +765,9 @@ fn wake(lock: *Lock) void {
     command.run(lock.gpa, lock.options.on_wake);
 }
 
-const clock_time_scale = 12;
-const clock_date_scale = 3;
-const clock_gap = 8 * clock_date_scale;
+const clock_time_size = 160;
+const clock_date_size = 48;
+const clock_gap = 32;
 
 fn startClock(lock: *Lock) void {
     if (lock.options.clock_time.len == 0 and lock.options.clock_date.len == 0) return;
@@ -798,27 +798,27 @@ fn updateClock(lock: *Lock) void {
 }
 
 fn renderClock(lock: *Lock, time: []const u8, date: []const u8) !void {
-    const time_w = gfx.textWidth(time, clock_time_scale);
-    const date_w = gfx.textWidth(date, clock_date_scale);
-    const time_h: i32 = if (time.len > 0) Font.height * clock_time_scale else 0;
-    const date_h: i32 = if (date.len > 0) Font.height * clock_date_scale else 0;
-    const gap: i32 = if (time_h > 0 and date_h > 0) clock_gap else 0;
+    const time_w = gfx.textWidth(time, clock_time_size);
+    const date_w = gfx.textWidth(date, clock_date_size);
+    const date_y: u16 = if (time.len > 0) Font.baseline(clock_time_size) + clock_gap else 0;
     const width: u31 = @intCast(@max(1, time_w, date_w));
-    const height: u31 = @intCast(@max(1, time_h + gap + date_h));
+    const height: u31 = if (date.len > 0) date_y + Font.lineHeight(clock_date_size) else Font.lineHeight(clock_time_size);
+    const top = Font.capTop(if (time.len > 0) clock_time_size else clock_date_size);
+    const bottom = if (date.len > 0) date_y + Font.baseline(clock_date_size) else Font.baseline(clock_time_size);
 
     var mapping = try shm_mem.Mapping.create("levee-clock", @as(usize, width) * height * 4);
     defer mapping.deinit();
     const canvas: gfx.Canvas = .{ .pixels = mapping.words(), .width = width, .height = height };
     canvas.clear();
     const color = lock.options.clock_color;
-    canvas.drawText(@divTrunc(width - time_w, 2), 0, time, color, clock_time_scale);
-    canvas.drawText(@divTrunc(width - date_w, 2), time_h + gap, date, color, clock_date_scale);
+    canvas.drawText(@divTrunc(width - time_w, 2), 0, time, color, clock_time_size);
+    canvas.drawText(@divTrunc(width - date_w, 2), date_y, date, color, clock_date_size);
 
     const pool = try lock.shm.?.createPool(mapping.fd, @intCast(mapping.bytes.len));
     defer pool.destroy();
     lock.clock_buffer = try pool.createBuffer(0, width, height, @as(i32, width) * 4, .argb8888);
     lock.clock_width = width;
-    lock.clock_height = height;
+    lock.clock_center = (top + bottom) / 2;
 }
 
 fn fatalOom() noreturn {
