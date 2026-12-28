@@ -10,70 +10,8 @@ pub const Canvas = struct {
     width: u31,
     height: u31,
 
-    pub fn fill(canvas: Canvas, color: Color) void {
-        @memset(canvas.pixels, opaque_alpha | color);
-    }
-
     pub fn clear(canvas: Canvas) void {
         @memset(canvas.pixels, 0);
-    }
-
-    fn set(canvas: Canvas, x: i32, y: i32, color: Color) void {
-        if (x < 0 or y < 0 or x >= canvas.width or y >= canvas.height) return;
-        canvas.pixels[@as(usize, @intCast(y)) * canvas.width + @as(usize, @intCast(x))] = opaque_alpha | color;
-    }
-
-    pub fn fillRect(canvas: Canvas, x0: i32, y0: i32, w: i32, h: i32, color: Color) void {
-        var y = y0;
-        while (y < y0 + h) : (y += 1) {
-            var x = x0;
-            while (x < x0 + w) : (x += 1) canvas.set(x, y, color);
-        }
-    }
-
-    pub fn drawDisk(canvas: Canvas, cx: f32, cy: f32, radius: f32, color: Color, bg: Color) void {
-        canvas.drawAnnulus(cx, cy, 0, radius, 0, math.tau, color, bg);
-    }
-
-    fn drawAnnulus(
-        canvas: Canvas,
-        cx: f32,
-        cy: f32,
-        inner: f32,
-        outer: f32,
-        start_rad: f32,
-        sweep_rad: f32,
-        color: Color,
-        bg: Color,
-    ) void {
-        const full_circle = sweep_rad >= math.tau;
-        const start = normalizeAngle(start_rad);
-
-        const bound: i32 = @intFromFloat(@ceil(outer) + 1);
-        const cxi: i32 = @intFromFloat(@floor(cx));
-        const cyi: i32 = @intFromFloat(@floor(cy));
-
-        var y = cyi - bound;
-        while (y <= cyi + bound) : (y += 1) {
-            var x = cxi - bound;
-            while (x <= cxi + bound) : (x += 1) {
-                const dx = @as(f32, @floatFromInt(x)) + 0.5 - cx;
-                const dy = @as(f32, @floatFromInt(y)) + 0.5 - cy;
-                const dist = @sqrt(dx * dx + dy * dy);
-
-                var coverage = math.clamp(outer - dist + 0.5, 0.0, 1.0);
-                if (inner > 0) coverage = @min(coverage, math.clamp(dist - inner + 0.5, 0.0, 1.0));
-                if (coverage <= 0) continue;
-
-                if (!full_circle) {
-                    const angle = normalizeAngle(math.atan2(dy, dx));
-                    const rel = normalizeAngle(angle - start);
-                    if (rel > sweep_rad) continue;
-                }
-
-                canvas.set(x, y, blend(color, bg, coverage));
-            }
-        }
     }
 
     /// Antialiased against transparency, for a cleared canvas.
@@ -101,8 +39,6 @@ pub const Canvas = struct {
     }
 };
 
-const opaque_alpha: u32 = 0xff00_0000;
-
 fn premultiplied(color: Color, alpha: u8) u32 {
     const a: u32 = alpha;
     const r = (channel(color, 16) * a + 127) / 255;
@@ -116,12 +52,6 @@ pub fn textWidth(text: []const u8, size: u16) i32 {
     var chars: Font.Chars = .{ .text = text };
     while (chars.next()) |_| width += Font.advance(size);
     return width;
-}
-
-fn normalizeAngle(a: f32) f32 {
-    var r = @mod(a, math.tau);
-    if (r < 0) r += math.tau;
-    return r;
 }
 
 fn channel(c: Color, shift: u5) u8 {
