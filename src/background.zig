@@ -1,88 +1,95 @@
 const std = @import("std");
 const mem = std.mem;
 const math = std.math;
+const posix = std.posix;
 
-const zigimg = @import("zigimg");
 const gfx = @import("render.zig");
 const shm = @import("shm.zig");
-const Video = @import("video.zig");
-const mp4 = @import("video/mp4.zig");
-
-const log = std.log.scoped(.background);
 
 pub const Mode = enum { fill, fit, stretch, center, tile };
 
-pub const DecodedImage = struct {
+/// A video has one slot on the screen, one for the next frame and one that the
+/// compositor may still hold.
+pub const video_slots = 3;
+
+/// What the decoder found. Its memfd holds the pixels of every slot, then a
+/// delay per frame in ms, all as u32.
+pub const Info = extern struct {
     width: u32,
     height: u32,
-    pixels: []u32,
-    @"opaque": bool = false,
+    slots: u32,
+    frames: u32,
+    /// Below 0 = forever.
+    loop_count: i32,
+    is_opaque: u32,
+    is_video: u32,
+
+    pub fn frameWords(info: Info) usize {
+        return @as(usize, info.width) * info.height;
+    }
+
+    /// wl_shm counts in i32.
+    pub fn size(info: Info) !usize {
+        if (info.width == 0 or info.height == 0 or info.slots == 0 or info.frames == 0) return error.EmptyImage;
+        const words = @as(u64, info.width) *| info.height *| info.slots +| info.frames;
+        if (words > math.maxInt(i32) / 4) return error.ImageTooLarge;
+        return @intCast(words * 4);
+    }
+};
+
+/// Asks the decoder for a video frame, and answers that it is there.
+pub const Frame = extern struct {
+    index: u32,
+    slot: u32,
+};
+
+pub const Picture = struct {
+    width: u32,
+    height: u32,
+    pixels: []const u32,
 };
 
 pub const Background = struct {
-    source: Source,
-    loop_count: i32,
-    mapping: shm.Mapping,
-    slots: []DecodedImage,
+    info: Info,
+    words: []align(std.heap.page_size_min) const u32,
+    delays_ms: []const u32,
 
-    pub const Source = union(enum) {
-        frames: Frames,
-        video: *Video,
-    };
-
-    pub const Frames = struct {
-        delays_ms: []u32,
-    };
+    /// Trusts nothing in `info` or the memfd: a broken file may have taken over
+    /// the decoder.
+    pub fn open(gpa: mem.Allocator, info: Info, memfd: posix.fd_t) !Background {
+        const size = try info.size();
+        if (info.slots != if (info.is_video != 0) video_slots else info.frames) return error.BadDecoder;
+        const words = try shm.view(memfd, size);
+        errdefer posix.munmap(mem.sliceAsBytes(words));
+        // A copy, the decoder can still write to the original.
+        const delays = try gpa.dupe(u32, words[info.slots * info.frameWords() ..][0..info.frames]);
+        for (delays) |*d| d.* = math.clamp(d.*, 1, 3_600_000);
+        return .{ .info = info, .words = words, .delays_ms = delays };
+    }
 
     pub fn deinit(bg: *Background, gpa: mem.Allocator) void {
-        switch (bg.source) {
-            .frames => |f| gpa.free(f.delays_ms),
-            .video => |v| v.destroy(),
-        }
-        gpa.free(bg.slots);
-        bg.mapping.deinit();
+        gpa.free(bg.delays_ms);
+        posix.munmap(mem.sliceAsBytes(bg.words));
         bg.* = undefined;
     }
 
-    pub fn frameCount(bg: Background) usize {
-        return switch (bg.source) {
-            .frames => |f| f.delays_ms.len,
-            .video => |v| v.frameCount(),
-        };
-    }
-
-    pub fn delayMs(bg: Background, index: usize) u32 {
-        return switch (bg.source) {
-            .frames => |f| f.delays_ms[index],
-            .video => |v| v.delayMs(index),
-        };
-    }
-
     pub fn isAnimated(bg: Background) bool {
-        return bg.frameCount() > 1;
+        return bg.info.frames > 1;
+    }
+
+    pub fn isVideo(bg: Background) bool {
+        return bg.info.is_video != 0;
     }
 
     pub fn slotOffset(bg: Background, slot: usize) usize {
-        return @intFromPtr(bg.slots[slot].pixels.ptr) - @intFromPtr(bg.mapping.bytes.ptr);
+        return slot * bg.info.frameWords() * 4;
     }
 
-    pub fn decodeInto(bg: Background, index: usize, slot: usize) !void {
-        try bg.source.video.decode(index, bg.slots[slot]);
+    pub fn picture(bg: Background, slot: usize) Picture {
+        const n = bg.info.frameWords();
+        return .{ .width = bg.info.width, .height = bg.info.height, .pixels = bg.words[slot * n ..][0..n] };
     }
 };
-
-pub const video_slots = 3;
-
-pub const max_decoded_bytes: usize = 256 * 1024 * 1024;
-
-const min_delay_ms: u32 = 20;
-const fallback_delay_ms: u32 = 100;
-
-pub fn clampDelay(seconds: f32) u32 {
-    if (!(seconds > 0)) return fallback_delay_ms;
-    const ms: u32 = @intFromFloat(@min(@round(seconds * 1000.0), 3_600_000.0));
-    return if (ms < min_delay_ms) fallback_delay_ms else ms;
-}
 
 pub const Playback = struct {
     index: usize = 0,
@@ -92,7 +99,7 @@ pub const Playback = struct {
 
     pub fn init(bg: Background, now_ms: i64) Playback {
         return .{
-            .due_ms = now_ms + bg.delayMs(0),
+            .due_ms = now_ms + bg.delays_ms[0],
             .finished = !bg.isAnimated(),
         };
     }
@@ -106,8 +113,8 @@ pub const Playback = struct {
         if (p.finished or now_ms < p.due_ms) return false;
 
         var next = p.index + 1;
-        if (next == bg.frameCount()) {
-            if (bg.loop_count >= 0 and p.loops_done >= bg.loop_count) {
+        if (next == bg.info.frames) {
+            if (bg.info.loop_count >= 0 and p.loops_done >= bg.info.loop_count) {
                 p.finished = true;
                 return false;
             }
@@ -116,122 +123,10 @@ pub const Playback = struct {
         }
 
         p.index = next;
-        p.due_ms = now_ms + bg.delayMs(next);
+        p.due_ms = now_ms + bg.delays_ms[next];
         return true;
     }
 };
-
-pub const max_file_bytes: usize = 512 * 1024 * 1024;
-
-pub fn load(gpa: mem.Allocator, io: std.Io, path: []const u8) !Background {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes));
-    // the video owns the bytes (it decodes samples from them on demand).
-    if (mp4.sniff(bytes)) return loadVideo(gpa, bytes);
-    defer gpa.free(bytes);
-    return loadImage(gpa, bytes);
-}
-
-fn loadVideo(gpa: mem.Allocator, bytes: []const u8) !Background {
-    const video = try Video.create(gpa, bytes, true);
-    errdefer video.destroy();
-
-    const frame_words = @as(usize, video.width()) * video.height();
-    var mapping = try shm.Mapping.create("levee-video", frame_words * 4 * video_slots);
-    errdefer mapping.deinit();
-
-    const slots = try gpa.alloc(DecodedImage, video_slots);
-    errdefer gpa.free(slots);
-    for (slots, 0..) |*slot, i| slot.* = .{
-        .width = video.width(),
-        .height = video.height(),
-        .pixels = mapping.words()[i * frame_words ..][0..frame_words],
-        .@"opaque" = true,
-    };
-    try video.decode(0, slots[0]);
-
-    return .{ .source = .{ .video = video }, .loop_count = -1, .mapping = mapping, .slots = slots };
-}
-
-fn loadImage(gpa: mem.Allocator, bytes: []const u8) !Background {
-    var image = try zigimg.Image.fromMemory(gpa, bytes);
-    defer image.deinit(gpa);
-    return fromImage(gpa, image);
-}
-
-fn fromImage(gpa: mem.Allocator, image: zigimg.Image) !Background {
-    if (image.width == 0 or image.height == 0) return error.EmptyImage;
-    if (image.width > math.maxInt(u31) or image.height > math.maxInt(u31)) {
-        return error.ImageTooLarge;
-    }
-
-    const w: u32 = @intCast(image.width);
-    const h: u32 = @intCast(image.height);
-
-    var count: usize = if (image.isAnimation()) image.animation.frames.items.len else 1;
-    const frame_words = @as(usize, w) * @as(usize, h);
-    if (count > 1 and count *| frame_words *| 4 > max_decoded_bytes) {
-        log.warn(
-            "animation has {d} frames of {d}x{d}, over the {d} MiB decode budget; showing only the first frame",
-            .{ count, w, h, max_decoded_bytes / (1024 * 1024) },
-        );
-        count = 1;
-    }
-
-    var mapping = try shm.Mapping.create("levee-image", count * frame_words * 4);
-    errdefer mapping.deinit();
-    const slots = try gpa.alloc(DecodedImage, count);
-    errdefer gpa.free(slots);
-    const delays = try gpa.alloc(u32, count);
-    errdefer gpa.free(delays);
-
-    for (slots, 0..) |*slot, i| {
-        const pixels = mapping.words()[i * frame_words ..][0..frame_words];
-        if (image.isAnimation()) {
-            const frame = image.animation.frames.items[i];
-            slot.* = try normalize(w, h, &frame.pixels, pixels);
-            delays[i] = clampDelay(frame.duration);
-        } else {
-            slot.* = try normalize(w, h, &image.pixels, pixels);
-            delays[i] = fallback_delay_ms;
-        }
-    }
-
-    return .{
-        .source = .{ .frames = .{ .delays_ms = delays } },
-        .loop_count = image.animation.loop_count,
-        .mapping = mapping,
-        .slots = slots,
-    };
-}
-
-fn normalize(w: u32, h: u32, storage: *const zigimg.color.PixelStorage, pixels: []u32) !DecodedImage {
-    const total = @as(usize, w) * @as(usize, h);
-    if (storage.len() < total) return error.TruncatedFrame;
-
-    var it = zigimg.color.PixelStorageIterator.init(storage);
-    var i: usize = 0;
-    var all_opaque = true;
-    while (it.next()) |c| : (i += 1) {
-        if (i == total) break;
-        pixels[i] = premultiply(to8(c.r), to8(c.g), to8(c.b), to8(c.a));
-        all_opaque = all_opaque and pixels[i] >> 24 == 255;
-    }
-
-    return .{ .width = w, .height = h, .pixels = pixels, .@"opaque" = all_opaque };
-}
-
-fn to8(v: f32) u8 {
-    return @intFromFloat(math.clamp(v, 0.0, 1.0) * 255.0 + 0.5);
-}
-
-pub fn premultiply(r: u8, g: u8, b: u8, a: u8) u32 {
-    const pm = struct {
-        fn f(c: u8, alpha: u8) u32 {
-            return (@as(u32, c) * alpha + 127) / 255;
-        }
-    }.f;
-    return @as(u32, a) << 24 | pm(r, a) << 16 | pm(g, a) << 8 | pm(b, a);
-}
 
 pub const Viewport = struct {
     src_x: f64,
@@ -310,7 +205,7 @@ fn centerAxis(img: u32, out: u32) struct { src: u32, len: u32, dst: i32 } {
 
 /// `.tile` (no viewporter equivalent): repeat the image over the whole
 /// canvas, pixels copied as they are (premultiplied argb8888).
-pub fn tile(canvas: gfx.Canvas, image: DecodedImage) void {
+pub fn tile(canvas: gfx.Canvas, image: Picture) void {
     if (image.width == 0 or image.height == 0) return;
     for (0..canvas.height) |y| {
         const src = image.pixels[(y % image.height) * image.width ..][0..image.width];
@@ -325,45 +220,48 @@ pub fn tile(canvas: gfx.Canvas, image: DecodedImage) void {
 
 const testing = std.testing;
 
-test "the test GIF decodes into sane RGBA8 frames" {
-    var bg = try loadImage(testing.allocator, @embedFile("assets/test.gif"));
+fn testInfo(slots: u32, frames: u32) Info {
+    return .{ .width = 4, .height = 2, .slots = slots, .frames = frames, .loop_count = -1, .is_opaque = 1, .is_video = 0 };
+}
+
+test "Info.size: pixels and delays, never more than a wl_shm pool takes" {
+    try testing.expectEqual((4 * 2 * 3 + 3) * 4, try testInfo(3, 3).size());
+    var info = testInfo(1, 1);
+    info.width = 0;
+    try testing.expectError(error.EmptyImage, info.size());
+    info.width = 30_000;
+    info.height = 30_000;
+    try testing.expectError(error.ImageTooLarge, info.size());
+    info.width = math.maxInt(u32);
+    info.height = math.maxInt(u32);
+    info.slots = math.maxInt(u32);
+    try testing.expectError(error.ImageTooLarge, info.size());
+}
+
+test "Background.open: checks what the decoder says" {
+    const info = testInfo(2, 2);
+    var m = try shm.Mapping.create("levee-test", try info.size());
+    defer m.deinit();
+    m.words()[8] = 0xff00_0001;
+    m.words()[16] = 0;
+    m.words()[17] = math.maxInt(u32);
+    try testing.expectError(error.NotSealed, Background.open(testing.allocator, info, m.fd));
+    try m.sealSize();
+
+    var bg = try Background.open(testing.allocator, info, m.fd);
     defer bg.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{ 1, 3_600_000 }, bg.delays_ms);
+    try testing.expectEqual(0xff00_0001, bg.picture(1).pixels[0]);
+    try testing.expectEqual(4 * 2 * 4, bg.slotOffset(1));
 
-    try testing.expect(bg.isAnimated());
-    const f = bg.source.frames;
-    try testing.expectEqual(bg.slots.len, f.delays_ms.len);
-
-    const first = bg.slots[0];
-    try testing.expect(first.width > 0);
-    try testing.expect(first.height > 0);
-
-    for (bg.slots, f.delays_ms) |frame, delay| {
-        try testing.expectEqual(first.width, frame.width);
-        try testing.expectEqual(first.height, frame.height);
-        try testing.expectEqual(@as(usize, frame.width) * frame.height, frame.pixels.len);
-        try testing.expect(delay >= min_delay_ms);
-    }
-
-    try testing.expect(!mem.eql(u32, bg.slots[0].pixels, bg.slots[1].pixels));
-    try testing.expectEqual(bg.slotOffset(1), first.pixels.len * 4);
+    try testing.expectError(error.TooSmall, Background.open(testing.allocator, testInfo(3, 3), m.fd));
+    try testing.expectError(error.BadDecoder, Background.open(testing.allocator, testInfo(1, 2), m.fd));
 }
 
-test "clampDelay treats zero and tiny GIF delays as 100ms" {
-    try testing.expectEqual(@as(u32, 100), clampDelay(0.0));
-    try testing.expectEqual(@as(u32, 100), clampDelay(0.01));
-    try testing.expectEqual(@as(u32, 100), clampDelay(-1.0));
-    try testing.expectEqual(@as(u32, 100), clampDelay(std.math.nan(f32)));
-    try testing.expectEqual(@as(u32, 20), clampDelay(0.02));
-    try testing.expectEqual(@as(u32, 600), clampDelay(0.6));
-}
-
-fn testBackground(delays: []u32, loop_count: i32) Background {
-    return .{
-        .source = .{ .frames = .{ .delays_ms = delays } },
-        .loop_count = loop_count,
-        .mapping = undefined,
-        .slots = &.{},
-    };
+fn testBackground(delays: []const u32, loop_count: i32) Background {
+    var info = testInfo(@intCast(delays.len), @intCast(delays.len));
+    info.loop_count = loop_count;
+    return .{ .info = info, .words = undefined, .delays_ms = delays };
 }
 
 test "Playback: a single frame never schedules anything" {
@@ -458,12 +356,6 @@ test "viewportFor: the source rect never leaves the buffer" {
         try testing.expect(v.src_y + v.src_h <= @as(f64, @floatFromInt(img[1])) + 1e-9);
         try testing.expect(v.dst_w > 0 and v.dst_h > 0);
     };
-}
-
-test "premultiply: opaque passes through, alpha scales the channels" {
-    try testing.expectEqual(@as(u32, 0xff112233), premultiply(0x11, 0x22, 0x33, 255));
-    try testing.expectEqual(@as(u32, 0x00000000), premultiply(0xff, 0xff, 0xff, 0));
-    try testing.expectEqual(@as(u32, 0x80808080), premultiply(0xff, 0xff, 0xff, 128));
 }
 
 test "tile repeats the image, clipping the last column and row" {
