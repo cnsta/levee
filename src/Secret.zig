@@ -9,7 +9,7 @@ pub const max_len = 1024;
 buf: [max_len]u8 align(heap.page_size_max) = @splat(0),
 len: usize = 0,
 
-pub fn protect(secret: *Secret) void {
+pub fn protect(secret: *const Secret) void {
     lockAgainstSwap(&secret.buf);
     excludeFromCoreDumpsBestEffort(&secret.buf);
     disableDumpingBestEffort();
@@ -27,14 +27,14 @@ fn lockAgainstSwap(buf: []align(heap.page_size_max) const u8) void {
         switch (posix.errno(mlock(buf.ptr, buf.len))) {
             .SUCCESS => return,
             .AGAIN => continue,
-            else => |e| std.process.fatal("mlock() on password buffer failed: E{s}", .{@tagName(e)}),
+            else => |e| return std.log.err("mlock() on password buffer failed: E{s}", .{@tagName(e)}),
         }
     }
-    std.process.fatal("mlock() on password buffer failed: EAGAIN after 10 attempts", .{});
+    std.log.err("mlock() on password buffer failed: EAGAIN after 10 attempts", .{});
 }
 
-fn excludeFromCoreDumpsBestEffort(buf: []align(heap.page_size_max) u8) void {
-    posix.madvise(buf.ptr, buf.len, posix.MADV.DONTDUMP) catch |err| {
+fn excludeFromCoreDumpsBestEffort(buf: []align(heap.page_size_max) const u8) void {
+    posix.madvise(@constCast(buf.ptr), buf.len, posix.MADV.DONTDUMP) catch |err| {
         std.log.warn("madvise(MADV_DONTDUMP) on password buffer failed: {s}", .{@errorName(err)});
     };
 }
