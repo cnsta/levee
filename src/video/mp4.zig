@@ -281,3 +281,26 @@ test "deltaToMs rounds and never returns zero" {
     try testing.expectEqual(@as(u32, 17), deltaToMs(1001, 60000));
     try testing.expectEqual(@as(u32, 1), deltaToMs(0, 90000));
 }
+
+test "parse: a broken file is an error, never a panic or a sample outside it" {
+    const bytes = try testing.allocator.dupe(u8, sample_video);
+    defer testing.allocator.free(bytes);
+    // Everything but the frames: the boxes before and after mdat.
+    var prng: std.Random.DefaultPrng = .init(0x1eee);
+    const random = prng.random();
+    var parsed: usize = 0;
+    for (0..20_000) |_| {
+        @memcpy(bytes, sample_video);
+        for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+            const i = random.uintLessThan(usize, bytes.len);
+            // Sizes and counts that overflow are the interesting ones.
+            bytes[i] = if (random.boolean()) 0xff else random.int(u8);
+        }
+        const file = bytes[0 .. bytes.len - if (random.boolean()) 0 else random.uintLessThan(usize, bytes.len)];
+        var track = parse(testing.allocator, file) catch continue;
+        defer track.deinit(testing.allocator);
+        parsed += 1;
+        for (0..track.samples.len) |s| _ = track.sampleBytes(file, s);
+    }
+    try testing.expect(parsed > 1000);
+}
