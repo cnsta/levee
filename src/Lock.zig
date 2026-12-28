@@ -9,6 +9,7 @@ const system = std.posix.system;
 const process = std.process;
 const fatal = process.fatal;
 
+const build_options = @import("build_options");
 const wayland = @import("wayland");
 const wl = wayland.client.wl;
 const ext = wayland.client.ext;
@@ -26,6 +27,8 @@ const bgimg = @import("background.zig");
 const shm_mem = @import("shm.zig");
 const Fade = @import("fade.zig").Fade;
 const command = @import("command.zig");
+const Decoder = @import("decoder.zig");
+const supervisor = @import("supervisor.zig");
 const spin = @import("spinner.zig");
 const rej = @import("reject.zig");
 const clock = @import("clock.zig");
@@ -35,7 +38,8 @@ pub const Color = enum { init, input, input_alt, verifying, fail };
 
 pub const Options = struct {
     ready_fd: ?posix.fd_t = null,
-    fork_on_lock: bool = false,
+    guard: ?supervisor.Links = null,
+    restarted: bool = false,
     ignore_empty_password: bool,
     init_color: u24,
     input_color: u24,
@@ -69,10 +73,14 @@ color: Color = .init,
 caps_lock: bool = false,
 secret: Secret,
 in_flight: ?auth.Attempt = null,
+submit_queued: bool = false,
+last_key_ms: i64 = 0,
 io: std.Io,
+decoder: ?Decoder = null,
 background: ?bgimg.Background = null,
 playback: bgimg.Playback = .{},
 bg_slot: usize = 0,
+ahead: ?struct { frame: bgimg.Frame, ready: bool = false } = null,
 bg_pool: ?*wl.ShmPool = null,
 bg_buffers: []BgBuffer = &.{},
 fade: ?Fade = null,
@@ -88,7 +96,7 @@ clock_buffer: ?*wl.Buffer = null,
 clock_width: u31 = 0,
 clock_center: i32 = 0,
 
-pollfds: [3]posix.pollfd,
+pollfds: [4]posix.pollfd,
 
 display: *wl.Display,
 compositor: ?*wl.Compositor = null,
@@ -106,16 +114,11 @@ outputs: wl.list.Head(Output, .link),
 xkb_context: *xkb.Context,
 
 pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Options) !void {
-    var background_image: ?bgimg.Background = null;
-    if (options.image_path) |path| {
-        background_image = bgimg.load(gpa, io, path) catch |err| blk: {
-            log.warn(
-                "failed to load background image '{s}': {s} (using the solid background color instead)",
-                .{ path, @errorName(err) },
-            );
-            break :blk null;
-        };
-    }
+    // Before there is a password or a Wayland connection to inherit.
+    const decoder: ?Decoder = if (options.image_path) |path| Decoder.start(gpa, path) catch |err| blk: {
+        log.err("failed to start the background decoder: {s} (using the solid background color instead)", .{@errorName(err)});
+        break :blk null;
+    } else null;
 
     var lock: Lock = .{
         .gpa = gpa,
@@ -124,18 +127,17 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
         .secret = .{},
         .pollfds = undefined,
         .display = wl.Display.connect(null) catch |err| {
-            fatal("failed to connect to a wayland compositor: {s}", .{@errorName(err)});
+            cannotLock("failed to connect to a wayland compositor: {s}", .{@errorName(err)});
         },
         .seats = undefined,
         .outputs = undefined,
         .xkb_context = xkb.Context.new(.no_flags) orelse fatalOom(),
         .io = io,
-        .background = background_image,
+        .decoder = decoder,
     };
+    const started_ms = lock.nowMs();
     defer lock.deinit();
     lock.secret.protect();
-
-    if (lock.background) |bg| lock.playback = .init(bg, lock.nowMs());
 
     lock.seats.init();
     lock.outputs.init();
@@ -143,6 +145,7 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
     const poll_wayland = 0;
     const poll_auth = 1;
     const poll_clock = 2;
+    const poll_decoder = 3;
 
     lock.pollfds[poll_wayland] = .{ .fd = lock.display.getFd(), .events = posix.POLL.IN, .revents = 0 };
     lock.pollfds[poll_auth] = .{ .fd = -1, .events = 0, .revents = 0 };
@@ -164,7 +167,7 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
     if (lock.single_pixel == null) fatalNotAdvertised(wp.SinglePixelBufferManagerV1);
     if (lock.session_lock_manager == null) fatalNotAdvertised(ext.SessionLockManagerV1);
 
-    lock.createBackgroundBuffers();
+    lock.awaitBackground(started_ms + 100);
     lock.startClock();
     if (lock.clock_timer) |t| lock.pollfds[poll_clock] = .{ .fd = t.fd, .events = posix.POLL.IN, .revents = 0 };
 
@@ -201,6 +204,11 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
         else
             .{ .fd = -1, .events = 0, .revents = 0 };
 
+        lock.pollfds[poll_decoder] = if (lock.decoder) |d|
+            .{ .fd = d.fd, .events = posix.POLL.IN, .revents = 0 }
+        else
+            .{ .fd = -1, .events = 0, .revents = 0 };
+
         _ = posix.poll(&lock.pollfds, lock.pollTimeoutMs()) catch |err| {
             fatal("poll() failed: {s}", .{@errorName(err)});
         };
@@ -208,6 +216,8 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
         if (lock.pollfds[poll_wayland].revents & posix.POLL.IN != 0) {
             const errno = lock.display.readEvents();
             if (errno != .SUCCESS) fatal("error reading wayland events: {s}", .{@tagName(errno)});
+            // Now, so that the ticks below see it: the next poll() may not end.
+            lock.dispatchPending();
         } else {
             lock.display.cancelRead();
         }
@@ -217,11 +227,17 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
             lock.updateClock();
         }
 
-        if (lock.in_flight != null and lock.pollfds[poll_auth].revents & posix.POLL.IN != 0) {
+        if (lock.pollfds[poll_decoder].revents != 0) lock.readDecoder();
+
+        // Any event: a child that died without an answer is only a HUP.
+        if (lock.in_flight != null and lock.pollfds[poll_auth].revents != 0) {
             const attempt = lock.in_flight.?;
             lock.in_flight = null;
             if (auth.finish(attempt)) {
                 lock.state = .unlocking;
+            } else if (lock.submit_queued) {
+                log.info("authentication failed, trying the next password", .{});
+                lock.submitPassword();
             } else {
                 lock.rejectPassword();
             }
@@ -240,19 +256,21 @@ pub fn run(gpa: mem.Allocator, io: std.Io, username: []const u8, options: Option
         lock.tickSpinner();
         lock.tickReject();
         lock.tickRepeat();
+        lock.tickForget();
     }
 
     const errno = lock.display.roundtrip();
     if (errno != .SUCCESS) fatal("final roundtrip failed: {s}", .{@tagName(errno)});
+    if (lock.options.guard) |links| links.reportUnlocked();
+}
+
+fn dispatchPending(lock: *Lock) void {
+    const errno = lock.display.dispatchPending();
+    if (errno != .SUCCESS) fatal("failed to dispatch pending wayland events: {s}", .{@tagName(errno)});
 }
 
 fn flushWaylandAndPrepareRead(lock: *Lock) void {
-    while (!lock.display.prepareRead()) {
-        const errno = lock.display.dispatchPending();
-        if (errno != .SUCCESS) {
-            fatal("failed to dispatch pending wayland events: {s}", .{@tagName(errno)});
-        }
-    }
+    while (!lock.display.prepareRead()) lock.dispatchPending();
 
     var it = list.safeIterator(Output, .link, &lock.outputs);
     while (it.next()) |output| output.renderRow();
@@ -283,10 +301,8 @@ fn flushWaylandAndPrepareRead(lock: *Lock) void {
 fn deinit(lock: *Lock) void {
     if (lock.clock_buffer) |b| b.destroy();
     if (lock.clock_timer) |t| t.deinit();
-    for (lock.bg_buffers) |b| b.wl_buffer.destroy();
-    if (lock.bg_buffers.len > 0) lock.gpa.free(lock.bg_buffers);
-    if (lock.bg_pool) |p| p.destroy();
-    if (lock.background) |*bg| bg.deinit(lock.gpa);
+    if (lock.decoder) |*d| d.stop();
+    lock.dropBackground();
     if (lock.compositor) |c| c.destroy();
     if (lock.subcompositor) |s| s.destroy();
     if (lock.shm) |s| s.destroy();
@@ -320,7 +336,7 @@ fn handleRegistryEvent(lock: *Lock, registry: *wl.Registry, event: wl.Registry.E
     switch (event) {
         .global => |ev| {
             if (mem.orderZ(u8, ev.interface, wl.Compositor.interface.name) == .eq) {
-                if (ev.version < 4) fatal("advertised wl_compositor version too old, need >= 4", .{});
+                if (ev.version < 4) cannotLock("advertised wl_compositor version too old, need >= 4", .{});
                 lock.compositor = try registry.bind(ev.name, wl.Compositor, 4);
             } else if (mem.orderZ(u8, ev.interface, wl.Subcompositor.interface.name) == .eq) {
                 lock.subcompositor = try registry.bind(ev.name, wl.Subcompositor, 1);
@@ -335,7 +351,7 @@ fn handleRegistryEvent(lock: *Lock, registry: *wl.Registry, event: wl.Registry.E
             } else if (mem.orderZ(u8, ev.interface, ext.SessionLockManagerV1.interface.name) == .eq) {
                 lock.session_lock_manager = try registry.bind(ev.name, ext.SessionLockManagerV1, 1);
             } else if (mem.orderZ(u8, ev.interface, wl.Output.interface.name) == .eq) {
-                if (ev.version < 4) fatal("advertised wl_output version too old, need >= 4", .{});
+                if (ev.version < 4) cannotLock("advertised wl_output version too old, need >= 4", .{});
                 const wl_output = try registry.bind(ev.name, wl.Output, 4);
                 errdefer wl_output.release();
 
@@ -350,7 +366,7 @@ fn handleRegistryEvent(lock: *Lock, registry: *wl.Registry, event: wl.Registry.E
                     .locking, .locked, .unlocking => try output.createSurface(),
                 }
             } else if (mem.orderZ(u8, ev.interface, wl.Seat.interface.name) == .eq) {
-                if (ev.version < 5) fatal("advertised wl_seat version too old, need >= 5", .{});
+                if (ev.version < 5) cannotLock("advertised wl_seat version too old, need >= 5", .{});
                 const wl_seat = try registry.bind(ev.name, wl.Seat, 5);
                 errdefer wl_seat.release();
                 try Seat.create(lock, ev.name, wl_seat);
@@ -381,6 +397,7 @@ fn sessionLockListener(_: *ext.SessionLockV1, event: ext.SessionLockV1.Event, lo
         .locked => {
             assert(lock.state == .locking);
             lock.state = .locked;
+            if (lock.options.guard) |*links| links.reportLocked();
             if (lock.options.ready_fd) |fd| {
                 const newline: [1]u8 = .{'\n'};
                 if (system.write(fd, &newline, 1) < 0) {
@@ -389,10 +406,8 @@ fn sessionLockListener(_: *ext.SessionLockV1, event: ext.SessionLockV1.Event, lo
                 _ = system.close(fd);
                 lock.options.ready_fd = null;
             }
-            if (lock.options.fork_on_lock) {
-                forkToBackground();
-                lock.secret.protect();
-            }
+            // The one that died may have turned the outputs off.
+            if (lock.options.restarted) command.run(lock.gpa, lock.options.on_wake);
             var it = lock.seats.iterator(.forward);
             while (it.next()) |seat| seat.watchIdle();
         },
@@ -402,7 +417,7 @@ fn sessionLockListener(_: *ext.SessionLockV1, event: ext.SessionLockV1.Event, lo
                 .locking => {
                     log.err("the compositor denied our session lock request " ++
                         "(is another ext-session-lock client already running?)", .{});
-                    process.exit(1);
+                    process.exit(supervisor.Exit.denied);
                 },
                 .locked, .unlocking => {
                     log.info("the compositor unlocked the session, exiting", .{});
@@ -417,7 +432,11 @@ fn sessionLockListener(_: *ext.SessionLockV1, event: ext.SessionLockV1.Event, lo
 
 pub fn submitPassword(lock: *Lock) void {
     assert(lock.state == .locked);
-    if (lock.in_flight != null) return;
+    if (lock.in_flight != null) {
+        lock.submit_queued = !lock.secret.isEmpty();
+        return;
+    }
+    lock.submit_queued = false;
 
     if (lock.options.ignore_empty_password and lock.secret.isEmpty()) {
         log.info("ignoring submission of empty password", .{});
@@ -425,16 +444,27 @@ pub fn submitPassword(lock: *Lock) void {
     }
 
     const stars = spin.starCount(lock.secret.slice());
-    lock.in_flight = auth.begin(lock.username, lock.secret.slice()) catch |err| {
+    lock.in_flight = auth.begin(lock.username, &lock.secret) catch |err| {
         log.err("failed to start authentication attempt: {s}", .{@errorName(err)});
+        lock.secret.clear();
         lock.prepareSpinner(stars);
         lock.rejectPassword();
-        lock.secret.clear();
         return;
     };
     lock.prepareSpinner(stars);
     lock.setColor(.verifying);
     lock.secret.clear();
+}
+
+/// The typed password changed, so an enter pressed before no longer counts.
+pub fn passwordEdited(lock: *Lock) void {
+    lock.submit_queued = false;
+}
+
+pub fn clearPassword(lock: *Lock) void {
+    lock.secret.clear();
+    lock.passwordEdited();
+    lock.setColor(.init);
 }
 
 pub fn rgb(lock: *const Lock, color: Color) u24 {
@@ -451,7 +481,7 @@ pub fn setColor(lock: *Lock, color: Color) void {
     if (lock.color == color) return;
     lock.color = color;
     if (color == .verifying) lock.spinner.start(lock.nowMs()) else lock.spinner.stop();
-    if (color == .fail and lock.reject_buffers[0] != null) lock.reject.start(lock.nowMs()) else lock.reject.stop();
+    if (color == .fail) lock.reject.start(lock.nowMs()) else lock.reject.stop();
     lock.redrawAll();
     if (color != .fail) lock.freeRejectBuffers();
 }
@@ -460,7 +490,8 @@ fn rejectPassword(lock: *Lock) void {
     log.info("authentication failed", .{});
     const start = lock.spinner.frame(lock.nowMs()) orelse 0;
     lock.freeRejectBuffers();
-    if (lock.spinner_count > 0) {
+    // Typed while verifying: its asterisks turn the fail color instead.
+    if (lock.spinner_count > 0 and lock.secret.isEmpty()) {
         lock.createRejectBuffers(lock.spinner_count, start) catch |err| {
             log.err("failed to create the reject animation: {s} (not showing it)", .{@errorName(err)});
             lock.freeRejectBuffers();
@@ -472,7 +503,7 @@ fn rejectPassword(lock: *Lock) void {
 fn tickReject(lock: *Lock) void {
     const now = lock.nowMs();
     if (lock.reject.done(now)) {
-        lock.setColor(.init);
+        lock.setColor(if (lock.secret.isEmpty()) .init else .input);
         return;
     }
     const frame = lock.reject.frame(now) orelse return;
@@ -527,6 +558,7 @@ fn pollTimeoutMs(lock: *Lock) i32 {
         if (lock.fade) |f| f.timeoutMs(now) else null,
         lock.spinner.timeoutMs(now),
         lock.reject.timeoutMs(now),
+        lock.forgetTimeoutMs(now),
     };
     var min: ?i32 = null;
     for (timeouts) |t| {
@@ -545,9 +577,23 @@ fn tickRepeat(lock: *Lock) void {
     while (it.next()) |seat| seat.tickRepeat(now);
 }
 
+/// A password typed and left for this long is cleared.
+const forget_after_ms = if (build_options.test_auth) 4_000 else 30_000;
+
+fn forgetTimeoutMs(lock: *const Lock, now: i64) ?i32 {
+    if (lock.secret.isEmpty() or lock.in_flight != null) return null;
+    return @intCast(std.math.clamp(lock.last_key_ms + forget_after_ms - now, 0, forget_after_ms));
+}
+
+fn tickForget(lock: *Lock) void {
+    if (lock.forgetTimeoutMs(lock.nowMs()) == 0) lock.clearPassword();
+}
+
 fn animationTimeoutMs(lock: *Lock, now: i64) ?i32 {
-    if (lock.background == null) return null;
+    const bg = lock.background orelse return null;
     if (lock.isBlack(now)) return null;
+    // The decoder's answer or a released buffer wakes the loop.
+    if (bg.isVideo() and (lock.ahead == null or !lock.ahead.?.ready)) return null;
 
     var ready = false;
     var it = list.safeIterator(Output, .link, &lock.outputs);
@@ -563,23 +609,97 @@ fn tickAnimation(lock: *Lock) void {
     const bg = lock.background orelse return;
     const now = lock.nowMs();
     if (lock.isBlack(now)) return;
-    if (!lock.playback.advance(bg, now)) return;
-    switch (bg.source) {
-        .frames => lock.bg_slot = lock.playback.index,
-        .video => {
-            // Every slot still held by the compositor: drop this frame.
-            const slot = lock.freeVideoSlot() orelse return;
-            bg.decodeInto(lock.playback.index, slot) catch |err| {
-                log.warn("background playback stopped: {s}", .{@errorName(err)});
-                lock.playback.finished = true;
-                return;
-            };
-            lock.bg_slot = slot;
-        },
+    if (bg.isVideo()) {
+        lock.requestFrame();
+        const next = lock.ahead orelse return;
+        if (!next.ready or !lock.playback.advance(bg, now)) return;
+        lock.bg_slot = next.frame.slot;
+        lock.ahead = null;
+        lock.requestFrame();
+    } else {
+        if (!lock.playback.advance(bg, now)) return;
+        lock.bg_slot = lock.playback.index;
     }
 
     var it = list.safeIterator(Output, .link, &lock.outputs);
     while (it.next()) |output| output.showBackground();
+}
+
+/// Ask for the frame after the current one, if there is a free slot for it.
+fn requestFrame(lock: *Lock) void {
+    if (lock.ahead != null) return;
+    const decoder = lock.decoder orelse return;
+    const slot = lock.freeVideoSlot() orelse return;
+    const frame: bgimg.Frame = .{
+        .index = @intCast((lock.playback.index + 1) % lock.background.?.info.frames),
+        .slot = @intCast(slot),
+    };
+    decoder.request(frame) catch |err| return lock.dropDecoder(err);
+    lock.ahead = .{ .frame = frame };
+}
+
+/// Lock with the picture if it is ready by `deadline_ms`, else without.
+fn awaitBackground(lock: *Lock, deadline_ms: i64) void {
+    while (lock.background == null) {
+        const decoder = lock.decoder orelse return;
+        const left = deadline_ms - lock.nowMs();
+        if (left <= 0) return;
+        var fds = [_]posix.pollfd{.{ .fd = decoder.fd, .events = posix.POLL.IN, .revents = 0 }};
+        const n = posix.poll(&fds, @intCast(left)) catch return;
+        if (n > 0) lock.readDecoder();
+    }
+}
+
+fn readDecoder(lock: *Lock) void {
+    lock.readDecoderOrFail() catch |err| lock.dropDecoder(err);
+}
+
+fn readDecoderOrFail(lock: *Lock) !void {
+    const decoder = &lock.decoder.?;
+    if (lock.background != null) {
+        const frame = try decoder.receive(bgimg.Frame) orelse return;
+        if (lock.ahead == null or !std.meta.eql(frame, lock.ahead.?.frame)) return error.BadDecoder;
+        lock.ahead.?.ready = true;
+        return;
+    }
+
+    const info = try decoder.receive(bgimg.Info) orelse return;
+    lock.background = try .open(lock.gpa, info, decoder.memfd);
+    const bg = lock.background.?;
+    if (lock.options.image_mode != .tile) lock.createBackgroundBuffers(bg, decoder.memfd) catch |err| {
+        lock.dropBackground();
+        return err;
+    };
+    lock.playback = .init(bg, lock.nowMs());
+    var it = list.safeIterator(Output, .link, &lock.outputs);
+    while (it.next()) |output| output.addBackground();
+
+    if (!bg.isVideo() or !bg.isAnimated()) {
+        decoder.stop();
+        lock.decoder = null;
+    }
+}
+
+/// The last picture stays.
+fn dropDecoder(lock: *Lock, reason: anyerror) void {
+    log.warn("the background decoder stopped: {s} ({s})", .{
+        @errorName(reason),
+        if (lock.background == null) "using the solid background color instead" else "keeping the last picture",
+    });
+    lock.decoder.?.stop();
+    lock.decoder = null;
+    lock.ahead = null;
+    lock.playback.finished = true;
+}
+
+fn dropBackground(lock: *Lock) void {
+    for (lock.bg_buffers) |b| b.wl_buffer.destroy();
+    if (lock.bg_buffers.len > 0) lock.gpa.free(lock.bg_buffers);
+    lock.bg_buffers = &.{};
+    if (lock.bg_pool) |p| p.destroy();
+    lock.bg_pool = null;
+    if (lock.background) |*bg| bg.deinit(lock.gpa);
+    lock.background = null;
 }
 
 const BgBuffer = struct {
@@ -593,36 +713,23 @@ const BgBuffer = struct {
     }
 };
 
-fn createBackgroundBuffers(lock: *Lock) void {
-    const bg = lock.background orelse return;
-    if (lock.options.image_mode == .tile) return;
-    lock.createBackgroundBuffersOrFail(bg) catch |err| {
-        log.warn("failed to share the background with the compositor: {s} (using the solid background color instead)", .{@errorName(err)});
-        for (lock.bg_buffers) |b| b.wl_buffer.destroy();
-        if (lock.bg_buffers.len > 0) lock.gpa.free(lock.bg_buffers);
-        lock.bg_buffers = &.{};
-        if (lock.bg_pool) |p| p.destroy();
-        lock.bg_pool = null;
-        lock.background.?.deinit(lock.gpa);
-        lock.background = null;
-    };
-}
-
-fn createBackgroundBuffersOrFail(lock: *Lock, bg: bgimg.Background) !void {
-    lock.bg_pool = try lock.shm.?.createPool(bg.mapping.fd, @intCast(bg.mapping.bytes.len));
-    const buffers = try lock.gpa.alloc(BgBuffer, bg.slots.len);
+/// The pool outlives the memfd.
+fn createBackgroundBuffers(lock: *Lock, bg: bgimg.Background, memfd: posix.fd_t) !void {
+    const width: i32 = @intCast(bg.info.width);
+    lock.bg_pool = try lock.shm.?.createPool(memfd, @intCast(bg.words.len * 4));
+    const buffers = try lock.gpa.alloc(BgBuffer, bg.info.slots);
     var made: usize = 0;
     errdefer {
         for (buffers[0..made]) |b| b.wl_buffer.destroy();
         lock.gpa.free(buffers);
     }
-    for (bg.slots, buffers, 0..) |slot, *b, i| {
+    for (buffers, 0..) |*b, i| {
         b.* = .{ .wl_buffer = try lock.bg_pool.?.createBuffer(
             @intCast(bg.slotOffset(i)),
-            @intCast(slot.width),
-            @intCast(slot.height),
-            @intCast(slot.width * 4),
-            if (slot.@"opaque") .xrgb8888 else .argb8888,
+            width,
+            @intCast(bg.info.height),
+            width * 4,
+            if (bg.info.is_opaque != 0) .xrgb8888 else .argb8888,
         ) };
         made += 1;
     }
@@ -826,22 +933,11 @@ fn fatalOom() noreturn {
 }
 
 fn fatalNotAdvertised(comptime Global: type) noreturn {
-    fatal("{s} not advertised by the compositor", .{Global.interface.name});
+    cannotLock("{s} not advertised by the compositor", .{Global.interface.name});
 }
 
-fn forkToBackground() void {
-    const rc = system.fork();
-    switch (posix.errno(rc)) {
-        .SUCCESS => {},
-        else => |err| fatal("fork() failed: E{s}", .{@tagName(err)}),
-    }
-    if (rc != 0) process.exit(0);
-
-    // can't fail: the child of a fork() is never a process group leader.
-    _ = system.setsid();
-    // don't keep some other filesystem busy, not worth aborting the lock over.
-    switch (posix.errno(system.chdir("/"))) {
-        .SUCCESS => {},
-        else => |err| log.warn("failed to change working directory to / after fork: E{s}", .{@tagName(err)}),
-    }
+/// Nothing is locked, and trying again won't help.
+fn cannotLock(comptime format: []const u8, args: anytype) noreturn {
+    log.err(format, args);
+    process.exit(supervisor.Exit.cannot_lock);
 }
