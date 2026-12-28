@@ -97,6 +97,7 @@ fn seatListener(wl_seat: *wl.Seat, event: wl.Seat.Event, seat: *Seat) void {
             } else if (!ev.capabilities.keyboard and seat.wl_keyboard != null) {
                 seat.wl_keyboard.?.release();
                 seat.wl_keyboard = null;
+                seat.repeat.stop();
             }
         },
     }
@@ -205,14 +206,14 @@ fn handleKey(seat: *Seat, xkb_state: *xkb.State, keycode: xkb.Keycode) bool {
     if (keysym == .NoSymbol) return false;
 
     const lock = seat.lock;
+    lock.last_key_ms = lock.nowMs();
     switch (@backingInt(keysym)) {
         @backingInt(xkb.Keysym.Return), @backingInt(xkb.Keysym.KP_Enter) => {
             lock.submitPassword();
             return false;
         },
         @backingInt(xkb.Keysym.Escape) => {
-            lock.secret.clear();
-            lock.setColor(.init);
+            lock.clearPassword();
             return false;
         },
         @backingInt(xkb.Keysym.u), @backingInt(xkb.Keysym.c) => {
@@ -221,13 +222,13 @@ fn handleKey(seat: *Seat, xkb_state: *xkb.State, keycode: xkb.Keycode) bool {
                 @fromBackingInt(@intCast(xkb.State.Component.mods_depressed | xkb.State.Component.mods_latched)),
             ) == 1;
             if (ctrl_active) {
-                lock.secret.clear();
-                lock.setColor(.init);
+                lock.clearPassword();
                 return false;
             }
         },
         @backingInt(xkb.Keysym.BackSpace) => {
             lock.secret.backspace();
+            lock.passwordEdited();
             if (lock.secret.isEmpty()) {
                 lock.setColor(.init);
             } else {
@@ -238,15 +239,33 @@ fn handleKey(seat: *Seat, xkb_state: *xkb.State, keycode: xkb.Keycode) bool {
         else => {},
     }
 
-    var scratch: [4]u8 = undefined;
-    const len = xkb_state.keyGetUtf8(keycode, &scratch);
-    if (len == 0) return false;
-    lock.secret.append(scratch[0..len]);
+    var scratch: [16]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    const text = typedText(&scratch, xkb_state.keyGetUtf8(keycode, &scratch)) orelse return false;
+    lock.secret.append(text);
+    lock.passwordEdited();
     switch (lock.color) {
         .init, .input_alt, .fail, .verifying => lock.setColor(.input),
         .input => lock.setColor(.input_alt),
     }
     return true;
+}
+
+fn typedText(buf: []const u8, len: usize) ?[]const u8 {
+    if (len == 0 or len >= buf.len) return null;
+    const text = buf[0..len];
+    for (text) |byte| if (std.ascii.isControl(byte)) return null;
+    return text;
+}
+
+test "typedText: whole characters, no control characters" {
+    try std.testing.expectEqualStrings("a", typedText("a\x00\x00\x00", 1).?);
+    try std.testing.expectEqualStrings("\u{1f511}", typedText("\u{1f511}\x00\x00", 4).?);
+    try std.testing.expectEqual(null, typedText("\x00\x00", 0));
+    try std.testing.expectEqual(null, typedText("\x7f\x00", 1)); // Delete
+    try std.testing.expectEqual(null, typedText("\t\x00", 1));
+    try std.testing.expectEqual(null, typedText("\x02\x00", 1)); // ctrl+b
+    try std.testing.expectEqual(null, typedText("abcd", 4)); // cut off
 }
 
 /// Fire the held key if its repeat is due (called from `Lock`'s loop).
