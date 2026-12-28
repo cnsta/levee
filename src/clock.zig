@@ -36,7 +36,8 @@ pub fn nextBoundary(t: i64, per_second: bool) i64 {
 }
 
 pub fn now() i64 {
-    return @intCast(c.time(null));
+    var ts: linux.timespec = undefined;
+    return if (linux.errno(linux.clock_gettime(.REALTIME, &ts)) == .SUCCESS) @intCast(ts.sec) else @intCast(c.time(null));
 }
 
 pub const Timer = struct {
@@ -107,4 +108,14 @@ test "Timer: arms in the past and fires at once" {
     var fds = [_]posix.pollfd{.{ .fd = t.fd, .events = posix.POLL.IN, .revents = 0 }};
     try testing.expectEqual(@as(usize, 1), try posix.poll(&fds, 1000));
     t.acknowledge();
+}
+
+test "now is never behind the timer that just fired" {
+    const t = try Timer.init();
+    defer t.deinit();
+    const at = now() + 1;
+    t.arm(at);
+    var fds = [_]posix.pollfd{.{ .fd = t.fd, .events = posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), try posix.poll(&fds, 2000));
+    try testing.expect(now() >= at);
 }
