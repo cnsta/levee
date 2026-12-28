@@ -7,20 +7,18 @@ const math = std.math;
 const c = @import("vpx");
 
 const mp4 = @import("video/mp4.zig");
-const DecodedImage = @import("background.zig").DecodedImage;
+const Slot = @import("image.zig").Slot;
 
 const log = std.log.scoped(.video);
 
 gpa: mem.Allocator,
 bytes: []const u8,
-owns_bytes: bool,
 track: mp4.Track,
 codec: c.vpx_codec_ctx_t,
 decoded: ?usize = null,
 
-pub fn create(gpa: mem.Allocator, bytes: []const u8, owns_bytes: bool) !*Video {
-    errdefer if (owns_bytes) gpa.free(bytes);
-
+/// Keeps reading from `bytes`.
+pub fn create(gpa: mem.Allocator, bytes: []const u8) !*Video {
     var track = try mp4.parse(gpa, bytes);
     errdefer track.deinit(gpa);
 
@@ -29,7 +27,6 @@ pub fn create(gpa: mem.Allocator, bytes: []const u8, owns_bytes: bool) !*Video {
     video.* = .{
         .gpa = gpa,
         .bytes = bytes,
-        .owns_bytes = owns_bytes,
         .track = track,
         .codec = undefined,
     };
@@ -50,7 +47,6 @@ pub fn destroy(video: *Video) void {
     const gpa = video.gpa;
     _ = c.vpx_codec_destroy(&video.codec);
     video.track.deinit(gpa);
-    if (video.owns_bytes) gpa.free(video.bytes);
     gpa.destroy(video);
 }
 
@@ -70,7 +66,7 @@ pub fn delayMs(video: *const Video, index: usize) u32 {
     return video.track.samples[index].delay_ms;
 }
 
-pub fn decode(video: *Video, index: usize, dst: DecodedImage) !void {
+pub fn decode(video: *Video, index: usize, dst: Slot) !void {
     var next: usize = if (video.decoded) |d| d + 1 else 0;
     if (index < next) next = 0;
     while (next <= index) : (next += 1) {
@@ -79,7 +75,7 @@ pub fn decode(video: *Video, index: usize, dst: DecodedImage) !void {
     }
 }
 
-fn feed(video: *Video, index: usize, convert: ?DecodedImage) !void {
+fn feed(video: *Video, index: usize, convert: ?Slot) !void {
     const data = video.track.sampleBytes(video.bytes, index);
     if (c.vpx_codec_decode(&video.codec, data.ptr, @intCast(data.len), null, 0) != c.VPX_CODEC_OK) {
         log.err("failed to decode frame {d}: {s}", .{ index, mem.sliceTo(c.vpx_codec_error(&video.codec), 0) });
@@ -186,7 +182,7 @@ pub const Matrix = struct {
 
 const lanes = 16;
 
-fn i420ToXrgb(planes: [3][*c]const u8, strides: [3]usize, dst: DecodedImage, m: Matrix) void {
+fn i420ToXrgb(planes: [3][*c]const u8, strides: [3]usize, dst: Slot, m: Matrix) void {
     for (0..dst.height) |row| {
         const y_row = planes[0] + row * strides[0];
         const u_row = planes[1] + (row / 2) * strides[1];
@@ -219,7 +215,7 @@ const testing = std.testing;
 const sample_video = @embedFile("assets/test.mp4");
 
 test "decodes the test clip: real pixels, frames change, loops back to 0" {
-    const video = try create(testing.allocator, sample_video, false);
+    const video = try create(testing.allocator, sample_video);
     defer video.destroy();
 
     try testing.expectEqual(@as(u32, 64), video.width());
@@ -243,9 +239,7 @@ test "decodes the test clip: real pixels, frames change, loops back to 0" {
 }
 
 test "create rejects garbage without leaking" {
-    try testing.expectError(error.Malformed, create(testing.allocator, "\x00\x00\x00\x08ftyp", false));
-    const owned = try testing.allocator.dupe(u8, "\x00\x00\x00\x08ftyp");
-    try testing.expectError(error.Malformed, create(testing.allocator, owned, true));
+    try testing.expectError(error.Malformed, create(testing.allocator, "\x00\x00\x00\x08ftyp"));
 }
 
 test "Matrix: limited-range black, white and gray, full-range passthrough" {
