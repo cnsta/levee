@@ -78,7 +78,8 @@ pub fn createSurface(output: *Output) !void {
     lock_surface.setListener(*Output, lockSurfaceListener, output);
     output.lock_surface = lock_surface;
 
-    if (lock.background != null) {
+    // The picture may still come, and stacking follows creation.
+    if (lock.background != null or lock.decoder != null) {
         output.bg = output.createChild(surface) catch null;
         if (output.bg) |c| {
             if (lock.options.image_mode != .tile) output.bg_viewport = lock.viewporter.?.getViewport(c.surface) catch null;
@@ -227,11 +228,18 @@ fn placeBackground(output: *Output) void {
     }
 
     const viewport = output.bg_viewport orelse return;
-    const img = bg.slots[0];
-    const v = background.viewportFor(lock.options.image_mode, img.width, img.height, output.width, output.height);
+    const v = background.viewportFor(lock.options.image_mode, bg.info.width, bg.info.height, output.width, output.height);
     viewport.setSource(.fromDouble(v.src_x), .fromDouble(v.src_y), .fromDouble(v.src_w), .fromDouble(v.src_h));
     viewport.setDestination(v.dst_w, v.dst_h);
     child.subsurface.setPosition(v.dst_x, v.dst_y);
+}
+
+/// The first picture came after the lock surface.
+pub fn addBackground(output: *Output) void {
+    if (!output.configured) return;
+    output.placeBackground();
+    output.surface.?.commit(); // applies the position
+    output.showBackground();
 }
 
 /// Attach the background's current frame, or mark this output stale while
@@ -247,7 +255,7 @@ pub fn showBackground(output: *Output) void {
     }
 
     const buffer = if (lock.options.image_mode == .tile)
-        output.tileBuffer(bg.slots[lock.bg_slot]) orelse return
+        output.tileBuffer(bg.picture(lock.bg_slot)) orelse return
     else
         lock.bgBuffer() orelse return;
 
@@ -258,7 +266,7 @@ pub fn showBackground(output: *Output) void {
     child.surface.commit();
 }
 
-fn tileBuffer(output: *Output, image: background.DecodedImage) ?*wl.Buffer {
+fn tileBuffer(output: *Output, image: background.Picture) ?*wl.Buffer {
     const sb = output.bg_tiles orelse return null;
     const buffer = sb.pickFree() orelse {
         output.stale = true;
