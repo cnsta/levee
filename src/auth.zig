@@ -2,6 +2,9 @@ const std = @import("std");
 const pam = @import("pam");
 const build_options = @import("build_options");
 
+const Secret = @import("Secret.zig");
+const proc = @import("proc.zig");
+
 const posix = std.posix;
 const system = std.posix.system;
 
@@ -10,13 +13,14 @@ const log = std.log.scoped(.auth);
 const service = "levee";
 
 pub const test_password = "levee-test";
+const test_password_wide = "levee-\u{1f511}";
 
 pub const Attempt = struct {
     fd: posix.fd_t,
     pid: posix.pid_t,
 };
 
-pub fn begin(username: []const u8, password: []const u8) !Attempt {
+pub fn begin(username: []const u8, password: *const Secret) !Attempt {
     var fds: [2]posix.fd_t = undefined;
     switch (posix.errno(system.pipe2(&fds, .{ .CLOEXEC = true }))) {
         .SUCCESS => {},
@@ -37,8 +41,11 @@ pub fn begin(username: []const u8, password: []const u8) !Attempt {
     const pid: posix.pid_t = @intCast(rc);
 
     if (pid == 0) {
-        _ = system.close(read_fd);
-        child(username, password, write_fd);
+        proc.setName("levee-auth");
+        proc.keepOnly(&.{write_fd});
+        // fork() copies the pages but not their mlock().
+        password.protect();
+        child(username, password.slice(), 3);
     }
 
     _ = system.close(write_fd);
@@ -63,11 +70,7 @@ pub fn finish(attempt: Attempt) bool {
 var current_password: ?[]const u8 = null;
 
 fn child(username: []const u8, password: []const u8, write_fd: posix.fd_t) noreturn {
-    if (build_options.test_auth) {
-        const ok = std.mem.eql(u8, password, test_password);
-        report(write_fd, ok);
-        std.process.exit(if (ok) 0 else 1);
-    }
+    if (build_options.test_auth) testChild(password, write_fd);
 
     current_password = password;
 
@@ -105,6 +108,14 @@ fn child(username: []const u8, password: []const u8, write_fd: posix.fd_t) noret
     std.process.exit(if (ok) 0 else 1);
 }
 
+fn testChild(password: []const u8, write_fd: posix.fd_t) noreturn {
+    if (std.mem.eql(u8, password, "levee-dies")) std.c._exit(139);
+    if (std.mem.eql(u8, password, "levee-slow")) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 900_000_000 }, null);
+    const ok = std.mem.eql(u8, password, test_password) or std.mem.eql(u8, password, test_password_wide);
+    report(write_fd, ok);
+    std.c._exit(if (ok) 0 else 1);
+}
+
 fn report(write_fd: posix.fd_t, ok: bool) void {
     const byte: [1]u8 = .{@intFromBool(ok)};
     if (system.write(write_fd, &byte, 1) < 0) {
@@ -138,6 +149,8 @@ fn converse(
 }
 
 test "begin/finish round-trips a failed authentication without hanging or leaking a zombie" {
-    const attempt = try begin("this-user-should-not-exist-xyz", "wrong");
+    var secret: Secret = .{};
+    secret.append("wrong");
+    const attempt = try begin("this-user-should-not-exist-xyz", &secret);
     try std.testing.expect(!finish(attempt));
 }
