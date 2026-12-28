@@ -10,12 +10,18 @@ const Lock = @import("Lock.zig");
 const flags = @import("flags.zig");
 const Config = @import("Config.zig");
 const command = @import("command.zig");
+const proc = @import("proc.zig");
+const supervisor = @import("supervisor.zig");
 
 test {
     _ = @import("Secret.zig");
     _ = @import("auth.zig");
     _ = @import("render.zig");
     _ = @import("background.zig");
+    _ = @import("image.zig");
+    _ = @import("decoder.zig");
+    _ = @import("proc.zig");
+    _ = @import("supervisor.zig");
     _ = @import("video.zig");
     _ = @import("video/mp4.zig");
     _ = @import("fade.zig");
@@ -75,8 +81,12 @@ const usage =
 pub fn main(init: process.Init) !void {
     const gpa = init.gpa;
 
+    const inherited = supervisor.inherited();
+
     const args = try init.minimal.args.toSlice(gpa);
     defer gpa.free(args);
+    // The kernel names a restarted one after /proc/self/exe.
+    if (inherited != null) proc.setNameAfter(args[0]);
 
     const result = flags.parser(&.{
         .{ .name = "h", .kind = .boolean },
@@ -146,7 +156,6 @@ pub fn main(init: process.Init) !void {
 
     var options: Lock.Options = .{
         .ignore_empty_password = config.ignore_empty_password or result.flags.@"ignore-empty-password",
-        .fork_on_lock = result.flags.@"fork-on-lock",
         .init_color = config.background.color,
         .input_color = config.colors.input,
         .input_alt_color = config.colors.input_alt,
@@ -217,6 +226,19 @@ pub fn main(init: process.Init) !void {
         });
     }
 
+    if (inherited) |links| {
+        options.guard = links;
+        options.restarted = true;
+        options.ready_fd = null; // the guard closed it
+        options.image_path = null; // it may be what crashed
+    } else {
+        const argv = try flag_arena.allocator().allocSentinel(?[*:0]const u8, args.len, null);
+        for (args, argv) |arg, *a| a.* = arg.ptr;
+        var cwd: [std.fs.max_path_bytes:0]u8 = @splat(0);
+        if (std.os.linux.errno(std.os.linux.getcwd(&cwd, cwd.len)) != .SUCCESS) cwd[0] = '/';
+        options.guard = supervisor.split(.{ .argv = argv.ptr, .cwd = &cwd }, result.flags.@"fork-on-lock");
+    }
+
     try Lock.run(gpa, init.io, username, options);
 }
 
@@ -240,6 +262,20 @@ fn fatalBadColor(raw: []const u8) noreturn {
 var runtime_log_level: log.Level = switch (@import("builtin").mode) {
     .debug => .debug,
     .safe, .fast, .small => .err,
+};
+
+pub const panic = std.debug.FullPanic(struct {
+    fn f(msg: []const u8, first_trace_addr: ?usize) noreturn {
+        proc.dieSoon();
+        std.debug.defaultPanic(msg, first_trace_addr);
+    }
+}.f);
+
+pub const debug = struct {
+    pub fn handleSegfault(addr: ?usize, name: []const u8, ctx: ?std.debug.CpuContextPtr) noreturn {
+        proc.dieSoon();
+        std.debug.defaultHandleSegfault(addr, name, ctx);
+    }
 };
 
 pub const std_options: std.Options = .{
